@@ -1,5 +1,5 @@
 -- Frostbyte :: Rivals suite
--- Version 1.8.0
+-- Version 1.9.0
 -- Live config bridge: http://127.0.0.1:7823/config
 -- In-game menu: RightShift (works standalone, no desktop app needed)
 -- Requires an executor with HttpGet (all mainstream ones have it).
@@ -7,7 +7,7 @@
 -- Silent aim uses executor metamethod hooks (hookmetamethod / getrawmetatable).
 
 local BRIDGE_URL = "http://127.0.0.1:7823"
-local VERSION = "1.8.0"
+local VERSION = "1.9.0"
 local CONFIG_TICK = 0.75
 
 local Players = game:GetService("Players")
@@ -35,6 +35,7 @@ local DEFAULTS = {
 	silent = 1,
 	fire_snap = 1,
 	lock_aim = 1,
+	bots = 1,
 	teamcheck = 1,
 	wallcheck = 1,
 	silent_wallcheck = 0,
@@ -377,6 +378,41 @@ local function canSee(targetPart)
 	return result == nil
 end
 
+local npcCache = {}
+local npcClock = 0
+
+local function refreshNpcs()
+	if not truthy(cfg.bots) then
+		npcCache = {}
+		return
+	end
+	local now = os.clock()
+	if now - npcClock < 0.75 then
+		return
+	end
+	npcClock = now
+
+	local list = {}
+	local scanned = 0
+	for _, instance in ipairs(Workspace:GetDescendants()) do
+		scanned = scanned + 1
+		if scanned > 6000 then
+			break
+		end
+		if instance:IsA("Model") then
+			local humanoid = instance:FindFirstChildOfClass("Humanoid")
+			local head = instance:FindFirstChild("Head")
+			if humanoid and head and humanoid.Health > 0 then
+				local owner = Players:GetPlayerFromCharacter(instance)
+				if owner == nil then
+					list[#list + 1] = { part = head, humanoid = humanoid }
+				end
+			end
+		end
+	end
+	npcCache = list
+end
+
 local function pickTarget(camera, center)
 	local fov = tonumber(cfg.aim_fov) or 140
 	local best = nil
@@ -396,6 +432,23 @@ local function pickTarget(camera, center)
 							best = head
 							bestScore = delta
 						end
+					end
+				end
+			end
+		end
+	end
+
+	refreshNpcs()
+	for _, npc in ipairs(npcCache) do
+		local head = npc.part
+		if head.Parent ~= nil and npc.humanoid.Health > 0 then
+			local point, onScreen = camera:WorldToViewportPoint(head.Position)
+			if point.Z > 0 and onScreen then
+				local delta = (Vector2.new(point.X, point.Y) - center).Magnitude
+				if delta <= fov and delta < bestScore then
+					if not truthy(cfg.wallcheck) or canSee(head) then
+						best = head
+						bestScore = delta
 					end
 				end
 			end
@@ -424,6 +477,23 @@ local function pickSilent(camera, center)
 							best = part
 							bestScore = delta
 						end
+					end
+				end
+			end
+		end
+	end
+
+	refreshNpcs()
+	for _, npc in ipairs(npcCache) do
+		local part = npc.part
+		if part.Parent ~= nil and npc.humanoid.Health > 0 then
+			local point, onScreen = camera:WorldToViewportPoint(part.Position)
+			if point.Z > 0 and onScreen then
+				local delta = (Vector2.new(point.X, point.Y) - center).Magnitude
+				if delta <= fov and delta < bestScore then
+					if not truthy(cfg.silent_wallcheck) or canSee(part) then
+						best = part
+						bestScore = delta
 					end
 				end
 			end
@@ -1470,6 +1540,7 @@ local function buildMenu()
 	addRow("aim", { kind = "toggle", label = "Silent aim", key = "silent" })
 	addRow("aim", { kind = "toggle", label = "Fire snap", key = "fire_snap" })
 	addRow("aim", { kind = "toggle", label = "Lock aim", key = "lock_aim" })
+	addRow("aim", { kind = "toggle", label = "Target bots", key = "bots" })
 	addRow("aim", {
 		kind = "action",
 		label = "Silent trigger",
