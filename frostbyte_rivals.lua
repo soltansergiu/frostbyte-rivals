@@ -1,5 +1,5 @@
 -- Frostbyte :: Rivals suite
--- Version 1.2.0
+-- Version 1.3.0
 -- Live config bridge: http://127.0.0.1:7823/config
 -- In-game menu: RightShift (works standalone, no desktop app needed)
 -- Requires an executor with HttpGet (all mainstream ones have it).
@@ -7,7 +7,7 @@
 -- Silent aim uses executor metamethod hooks (hookmetamethod / getrawmetatable).
 
 local BRIDGE_URL = "http://127.0.0.1:7823"
-local VERSION = "1.2.0"
+local VERSION = "1.3.0"
 local CONFIG_TICK = 0.75
 
 local Players = game:GetService("Players")
@@ -32,7 +32,7 @@ local DEFAULTS = {
 	fullbright = 0,
 	watermark = 1,
 	aim = 1,
-	silent = 0,
+	silent = 1,
 	teamcheck = 1,
 	wallcheck = 1,
 	silent_wallcheck = 0,
@@ -40,9 +40,10 @@ local DEFAULTS = {
 	aim_key = "rmb",
 	aim_mode = "hold",
 	aim_fov = 140,
-	silent_fov = 250,
+	silent_fov = 200,
 	aim_smooth = 12,
-	aim_prediction = 0.05,
+	aim_maxspeed = 540,
+	aim_prediction = 0.06,
 	max_dist = 500,
 	menu = 1,
 }
@@ -199,8 +200,8 @@ local function initOverlay()
 		fovCircle.NumSides = 64
 		fovCircle.Radius = 140
 		fovCircle.Filled = false
-		fovCircle.Color = Color3.fromRGB(125, 211, 252)
-		fovCircle.Transparency = 0.35
+		fovCircle.Color = Color3.fromRGB(220, 238, 255)
+		fovCircle.Transparency = 0.3
 		fovCircle.Visible = false
 
 		watermarkLine = Drawing.new("Text")
@@ -209,7 +210,7 @@ local function initOverlay()
 		watermarkLine.OutlineColor = Color3.fromRGB(0, 0, 0)
 		watermarkLine.Size = 14
 		watermarkLine.Font = 2
-		watermarkLine.Color = Color3.fromRGB(236, 246, 255)
+		watermarkLine.Color = Color3.fromRGB(240, 248, 255)
 		watermarkLine.Visible = false
 
 		bridgeLine = Drawing.new("Text")
@@ -218,7 +219,7 @@ local function initOverlay()
 		bridgeLine.OutlineColor = Color3.fromRGB(0, 0, 0)
 		bridgeLine.Size = 12
 		bridgeLine.Font = 2
-		bridgeLine.Color = Color3.fromRGB(148, 190, 233)
+		bridgeLine.Color = Color3.fromRGB(155, 190, 220)
 		bridgeLine.Visible = false
 
 		statusLine = Drawing.new("Text")
@@ -227,7 +228,7 @@ local function initOverlay()
 		statusLine.OutlineColor = Color3.fromRGB(0, 0, 0)
 		statusLine.Size = 11
 		statusLine.Font = 2
-		statusLine.Color = Color3.fromRGB(140, 160, 185)
+		statusLine.Color = Color3.fromRGB(150, 165, 185)
 		statusLine.Visible = false
 	end)
 end
@@ -402,7 +403,7 @@ local function pickTarget(camera, center)
 end
 
 local function pickSilent(camera, center)
-	local fov = tonumber(cfg.silent_fov) or 250
+	local fov = tonumber(cfg.silent_fov) or 200
 	local best = nil
 	local bestScore = math.huge
 
@@ -427,6 +428,28 @@ local function pickSilent(camera, center)
 	end
 
 	return best
+end
+
+local function targetStillValid(part, camera, center)
+	if part == nil or part.Parent == nil then
+		return false
+	end
+	local humanoid = part.Parent:FindFirstChildOfClass("Humanoid")
+	if humanoid == nil or humanoid.Health <= 0 then
+		return false
+	end
+	local point, onScreen = camera:WorldToViewportPoint(part.Position)
+	if point.Z <= 0 or not onScreen then
+		return false
+	end
+	local delta = (Vector2.new(point.X, point.Y) - center).Magnitude
+	if delta > (tonumber(cfg.aim_fov) or 140) + 30 then
+		return false
+	end
+	if truthy(cfg.wallcheck) and not canSee(part) then
+		return false
+	end
+	return true
 end
 
 ----------------------------------------------------------------------
@@ -624,8 +647,10 @@ local function updateSilent(camera, center)
 end
 
 ----------------------------------------------------------------------
--- Aim assist
+-- Aim assist (sticky target, angular smoothing, speed clamp)
 ----------------------------------------------------------------------
+local aimLock = { part = nil, untilTime = 0 }
+
 local function updateAim(camera, center, dt)
 	if fovCircle then
 		fovCircle.Radius = tonumber(cfg.aim_fov) or 140
@@ -636,6 +661,7 @@ local function updateAim(camera, center, dt)
 	local localHumanoid = LocalPlayer.Character and LocalPlayer.Character:FindFirstChildOfClass("Humanoid")
 	if not truthy(cfg.aim) or (localHumanoid and localHumanoid.Health <= 0) then
 		aimToggle = false
+		aimLock.part = nil
 		return
 	end
 
@@ -651,56 +677,93 @@ local function updateAim(camera, center, dt)
 		aimToggle = false
 	end
 	if not active then
+		aimLock.part = nil
 		return
 	end
 
-	local head = pickTarget(camera, center)
-	if head == nil then
+	local targetPart
+	if aimLock.part and os.clock() < aimLock.untilTime
+		and targetStillValid(aimLock.part, camera, center) then
+		targetPart = aimLock.part
+	else
+		targetPart = pickTarget(camera, center)
+		aimLock.part = targetPart
+		aimLock.untilTime = os.clock() + 0.35
+	end
+	if targetPart == nil then
 		return
 	end
 
-	local target = head.Position
+	local target = targetPart.Position
 	local prediction = tonumber(cfg.aim_prediction) or 0
 	if prediction > 0 then
-		local velocity = head.AssemblyLinearVelocity or head.Velocity or Vector3.new()
+		local velocity = targetPart.AssemblyLinearVelocity or targetPart.Velocity or Vector3.new()
 		target = target + velocity * prediction
 	end
 
-	local desired = CFrame.lookAt(camera.CFrame.Position, target)
-	local smooth = math.max(tonumber(cfg.aim_smooth) or 12, 0.1)
-	local alpha = 1 - math.exp(-smooth * dt)
-	camera.CFrame = camera.CFrame:Lerp(desired, alpha)
+	local origin = camera.CFrame.Position
+	local offset = target - origin
+	if offset.Magnitude < 0.5 then
+		return
+	end
+
+	local currentDir = camera.CFrame.LookVector
+	local desiredDir = offset.Unit
+	local dot = math.clamp(currentDir:Dot(desiredDir), -1, 1)
+	local angle = math.acos(dot)
+
+	if angle <= 0.003 then
+		return
+	end
+
+	local smooth = math.max(tonumber(cfg.aim_smooth) or 12, 0.5)
+	local ease = 1 - math.exp(-smooth * dt)
+
+	-- if the player is actively moving the mouse, ease off so aim never fights input
+	local mouseDelta = UserInputService:GetMouseDelta()
+	if mouseDelta.Magnitude > 3 then
+		ease = ease * 0.45
+	end
+
+	local maxStep = math.rad(tonumber(cfg.aim_maxspeed) or 540) * dt
+	local t = math.min(ease, maxStep / math.max(angle, 0.0001))
+
+	local newDir = currentDir:Lerp(desiredDir, t)
+	if newDir.Magnitude < 0.001 then
+		return
+	end
+	newDir = newDir.Unit
+	camera.CFrame = CFrame.lookAt(origin, origin + newDir)
 end
 
 ----------------------------------------------------------------------
 -- In-game menu (black + snow)
 ----------------------------------------------------------------------
 local MENU_KEY = Enum.KeyCode.RightShift
-local PANEL_W = 344
-local PANEL_H = 492
-local SNOW_COUNT = 20
+local PANEL_W = 352
+local PANEL_H = 500
+local SNOW_COUNT = 16
 
 local THEME = {
-	panel = Color3.fromRGB(5, 7, 10),
-	titleBar = Color3.fromRGB(3, 4, 6),
-	row = Color3.fromRGB(11, 14, 20),
-	rowHover = Color3.fromRGB(18, 22, 30),
-	rowSelected = Color3.fromRGB(24, 29, 39),
-	border = Color3.fromRGB(32, 37, 48),
+	panel = Color3.fromRGB(6, 8, 12),
+	titleBar = Color3.fromRGB(4, 5, 8),
+	row = Color3.fromRGB(14, 17, 24),
+	rowHover = Color3.fromRGB(20, 24, 33),
+	rowSelected = Color3.fromRGB(22, 27, 37),
+	border = Color3.fromRGB(30, 35, 46),
 	text = Color3.fromRGB(240, 246, 255),
 	muted = Color3.fromRGB(126, 135, 152),
-	accent = Color3.fromRGB(199, 233, 255),
-	good = Color3.fromRGB(140, 236, 200),
-	pillOff = Color3.fromRGB(36, 40, 50),
-	thumbOff = Color3.fromRGB(138, 147, 166),
+	accent = Color3.fromRGB(214, 236, 255),
+	accentDim = Color3.fromRGB(150, 196, 230),
+	pillOff = Color3.fromRGB(34, 38, 48),
+	thumbOff = Color3.fromRGB(132, 141, 160),
 	thumbOn = Color3.fromRGB(5, 7, 10),
+	chip = Color3.fromRGB(9, 11, 16),
 }
 
 local menu = {
 	gui = nil,
 	frame = nil,
-	title = nil,
-	tabBar = nil,
 	tabs = {},
 	contents = {},
 	rows = {},
@@ -714,7 +777,7 @@ local menu = {
 }
 
 local function rowVisible(row)
-	return row and row.tab == menu.tab and row.kind ~= "header"
+	return row ~= nil and row.tab == menu.tab and row.kind ~= "header"
 end
 
 local function visibleRows()
@@ -768,16 +831,6 @@ local function formatValue(row)
 	return ""
 end
 
-local function styleButton(button, radius)
-	button.BackgroundColor3 = THEME.row
-	button.BackgroundTransparency = 0.06
-	button.BorderSizePixel = 0
-	button.AutoButtonColor = false
-	local corner = Instance.new("UICorner")
-	corner.CornerRadius = UDim.new(0, radius or 7)
-	corner.Parent = button
-end
-
 local function refreshPill(row)
 	if not row.pillTrack then
 		return
@@ -798,30 +851,29 @@ local function refreshMenu()
 		elseif row.valueChip then
 			row.valueChip.Text = tostring(formatValue(row))
 		end
-		if row.button then
-			if row == menu.selectedRow then
-				row.button.BackgroundColor3 = THEME.rowSelected
-				row.button.BackgroundTransparency = 0
-			else
-				row.button.BackgroundColor3 = THEME.row
-				row.button.BackgroundTransparency = 0.06
-			end
-		end
 		if row.kind == "info" and row.valueLabel then
 			row.valueLabel.Text = row.text and row.text() or ""
+		end
+		if row.button then
+			local selected = row == menu.selectedRow
+			row.button.BackgroundColor3 = selected and THEME.rowSelected or THEME.row
+			row.button.BackgroundTransparency = 0
+			if row.accentBar then
+				row.accentBar.Visible = selected
+			end
 		end
 	end
 	for key, tab in pairs(menu.tabs) do
 		if key == menu.tab then
 			tab.TextColor3 = THEME.text
-			tab.BackgroundColor3 = THEME.rowHover
+			tab.BackgroundColor3 = THEME.rowSelected
 		else
 			tab.TextColor3 = THEME.muted
 			tab.BackgroundColor3 = THEME.titleBar
 		end
 	end
 	if menu.footer then
-		menu.footer.Text = "RShift close   Up/Down select   Enter toggle   Left/Right adjust"
+		menu.footer.Text = "RShift close     Up/Down select     Enter toggle     Left/Right adjust"
 	end
 end
 
@@ -872,18 +924,44 @@ local function newLabel(parent, text, size, color, bold, align)
 	return label
 end
 
+local function chipify(label, width)
+	label.BackgroundColor3 = THEME.chip
+	label.BorderSizePixel = 0
+	local c = Instance.new("UICorner")
+	c.CornerRadius = UDim.new(0, 5)
+	c.Parent = label
+	return label
+end
+
 local function addRow(tabKey, spec)
 	local parent = menu.contents[tabKey]
 	local button = Instance.new("TextButton")
-	button.Size = UDim2.new(1, 0, 0, 30)
+	button.Size = UDim2.new(1, 0, 0, 32)
 	button.Text = ""
-	styleButton(button, 7)
+	button.BackgroundColor3 = THEME.row
+	button.BorderSizePixel = 0
+	button.AutoButtonColor = false
 	button.LayoutOrder = #menu.rows + 1
 	button.Parent = parent
+	local rowCorner = Instance.new("UICorner")
+	rowCorner.CornerRadius = UDim.new(0, 8)
+	rowCorner.Parent = button
 
-	local label = newLabel(button, spec.label, 13, THEME.text)
-	label.Position = UDim2.fromOffset(12, 0)
-	label.Size = UDim2.new(1, -140, 1, 0)
+	local accentBar = Instance.new("Frame")
+	accentBar.Size = UDim2.fromOffset(3, 16)
+	accentBar.Position = UDim2.new(0, 6, 0.5, -8)
+	accentBar.BackgroundColor3 = THEME.accent
+	accentBar.BorderSizePixel = 0
+	accentBar.Visible = false
+	accentBar.ZIndex = 6
+	accentBar.Parent = button
+	local barCorner = Instance.new("UICorner")
+	barCorner.CornerRadius = UDim.new(1, 0)
+	barCorner.Parent = accentBar
+
+	local label = newLabel(button, spec.label, 12.5, THEME.text)
+	label.Position = UDim2.fromOffset(16, 0)
+	label.Size = UDim2.new(1, -166, 1, 0)
 
 	local row = {
 		kind = spec.kind,
@@ -898,27 +976,28 @@ local function addRow(tabKey, spec)
 		text = spec.text,
 		activate = spec.activate,
 		button = button,
+		accentBar = accentBar,
 	}
 
 	if spec.kind == "toggle" then
 		local track = Instance.new("Frame")
 		track.Size = UDim2.fromOffset(40, 20)
 		track.AnchorPoint = Vector2.new(1, 0.5)
-		track.Position = UDim2.new(1, -10, 0.5, 0)
+		track.Position = UDim2.new(1, -12, 0.5, 0)
 		track.BackgroundColor3 = THEME.pillOff
 		track.BorderSizePixel = 0
-		track.ZIndex = 5
+		track.ZIndex = 6
 		track.Parent = button
-		local corner = Instance.new("UICorner")
-		corner.CornerRadius = UDim.new(1, 0)
-		corner.Parent = track
+		local trackCorner = Instance.new("UICorner")
+		trackCorner.CornerRadius = UDim.new(1, 0)
+		trackCorner.Parent = track
 
 		local thumb = Instance.new("Frame")
 		thumb.Size = UDim2.fromOffset(16, 16)
 		thumb.Position = UDim2.new(0, 2, 0.5, 0)
 		thumb.BackgroundColor3 = THEME.thumbOff
 		thumb.BorderSizePixel = 0
-		thumb.ZIndex = 6
+		thumb.ZIndex = 7
 		thumb.Parent = track
 		local thumbCorner = Instance.new("UICorner")
 		thumbCorner.CornerRadius = UDim.new(1, 0)
@@ -927,60 +1006,51 @@ local function addRow(tabKey, spec)
 		row.pillTrack = track
 		row.pillThumb = thumb
 	elseif spec.kind == "stepper" then
-		label.Size = UDim2.new(1, -150, 1, 0)
+		label.Size = UDim2.new(1, -158, 1, 0)
 
 		local minus = Instance.new("TextButton")
-		minus.Size = UDim2.fromOffset(24, 22)
+		minus.Size = UDim2.fromOffset(26, 24)
 		minus.AnchorPoint = Vector2.new(1, 0.5)
-		minus.Position = UDim2.new(1, -76, 0.5, 0)
+		minus.Position = UDim2.new(1, -114, 0.5, 0)
 		minus.Text = "-"
 		minus.Font = Enum.Font.GothamBold
 		minus.TextSize = 14
 		minus.TextColor3 = THEME.text
-		minus.BackgroundColor3 = THEME.pillOff
+		minus.BackgroundColor3 = THEME.chip
 		minus.BorderSizePixel = 0
-		minus.ZIndex = 5
+		minus.AutoButtonColor = false
+		minus.ZIndex = 6
 		minus.Parent = button
-		pcall(function()
-			local c = Instance.new("UICorner")
-			c.CornerRadius = UDim.new(0, 5)
-			c.Parent = minus
-		end)
+		local minusCorner = Instance.new("UICorner")
+		minusCorner.CornerRadius = UDim.new(0, 5)
+		minusCorner.Parent = minus
 
-		local value = Instance.new("TextLabel")
-		value.Size = UDim2.fromOffset(56, 22)
+		local value = chipify(Instance.new("TextLabel"), 58)
+		value.Size = UDim2.fromOffset(58, 24)
 		value.AnchorPoint = Vector2.new(1, 0.5)
-		value.Position = UDim2.new(1, -48, 0.5, 0)
-		value.BackgroundColor3 = THEME.titleBar
-		value.BorderSizePixel = 0
+		value.Position = UDim2.new(1, -46, 0.5, 0)
 		value.Font = Enum.Font.GothamBold
 		value.TextSize = 11
 		value.TextColor3 = THEME.accent
-		value.ZIndex = 5
+		value.ZIndex = 6
 		value.Parent = button
-		pcall(function()
-			local c = Instance.new("UICorner")
-			c.CornerRadius = UDim.new(0, 5)
-			c.Parent = value
-		end)
 
 		local plus = Instance.new("TextButton")
-		plus.Size = UDim2.fromOffset(24, 22)
+		plus.Size = UDim2.fromOffset(26, 24)
 		plus.AnchorPoint = Vector2.new(1, 0.5)
-		plus.Position = UDim2.new(1, -10, 0.5, 0)
+		plus.Position = UDim2.new(1, -12, 0.5, 0)
 		plus.Text = "+"
 		plus.Font = Enum.Font.GothamBold
 		plus.TextSize = 14
 		plus.TextColor3 = THEME.text
-		plus.BackgroundColor3 = THEME.pillOff
+		plus.BackgroundColor3 = THEME.chip
 		plus.BorderSizePixel = 0
-		plus.ZIndex = 5
+		plus.AutoButtonColor = false
+		plus.ZIndex = 6
 		plus.Parent = button
-		pcall(function()
-			local c = Instance.new("UICorner")
-			c.CornerRadius = UDim.new(0, 5)
-			c.Parent = plus
-		end)
+		local plusCorner = Instance.new("UICorner")
+		plusCorner.CornerRadius = UDim.new(0, 5)
+		plusCorner.Parent = plus
 
 		minus.MouseButton1Click:Connect(function()
 			stepRow(row, -1)
@@ -993,22 +1063,15 @@ local function addRow(tabKey, spec)
 
 		row.valueChip = value
 	elseif spec.kind == "action" then
-		local chip = Instance.new("TextLabel")
-		chip.Size = UDim2.fromOffset(84, 22)
+		local chip = chipify(Instance.new("TextLabel"), 92)
+		chip.Size = UDim2.fromOffset(92, 24)
 		chip.AnchorPoint = Vector2.new(1, 0.5)
-		chip.Position = UDim2.new(1, -10, 0.5, 0)
-		chip.BackgroundColor3 = THEME.titleBar
-		chip.BorderSizePixel = 0
+		chip.Position = UDim2.new(1, -12, 0.5, 0)
 		chip.Font = Enum.Font.GothamBold
 		chip.TextSize = 10.5
 		chip.TextColor3 = THEME.accent
-		chip.ZIndex = 5
+		chip.ZIndex = 6
 		chip.Parent = button
-		pcall(function()
-			local c = Instance.new("UICorner")
-			c.CornerRadius = UDim.new(0, 5)
-			c.Parent = chip
-		end)
 		row.valueChip = chip
 	elseif spec.kind == "info" then
 		local info = newLabel(button, "", 11, THEME.muted, false, Enum.TextXAlignment.Right)
@@ -1016,8 +1079,10 @@ local function addRow(tabKey, spec)
 		info.Size = UDim2.new(1, -24, 1, 0)
 		row.valueLabel = info
 	elseif spec.kind == "button" then
-		button.BackgroundColor3 = THEME.rowHover
-		button.BackgroundTransparency = 0
+		label.Position = UDim2.fromOffset(0, 0)
+		label.Size = UDim2.new(1, 0, 1, 0)
+		label.TextXAlignment = Enum.TextXAlignment.Center
+		label.Font = Enum.Font.GothamBold
 	end
 
 	button.MouseButton1Click:Connect(function()
@@ -1028,13 +1093,11 @@ local function addRow(tabKey, spec)
 	button.MouseEnter:Connect(function()
 		if row ~= menu.selectedRow then
 			button.BackgroundColor3 = THEME.rowHover
-			button.BackgroundTransparency = 0
 		end
 	end)
 	button.MouseLeave:Connect(function()
 		if row ~= menu.selectedRow then
 			button.BackgroundColor3 = THEME.row
-			button.BackgroundTransparency = 0.06
 		end
 	end)
 
@@ -1049,8 +1112,8 @@ local function addHeader(tabKey, text)
 	local parent = menu.contents[tabKey]
 	local label = newLabel(parent, string.upper(text), 9.5, THEME.muted, true)
 	label.Size = UDim2.new(1, 0, 0, 20)
+	label.Position = UDim2.fromOffset(4, 4)
 	label.LayoutOrder = #menu.rows + 1
-	label.Position = UDim2.fromOffset(12, 6)
 	menu.rows[#menu.rows + 1] = { kind = "header", tab = tabKey, label = text }
 end
 
@@ -1072,7 +1135,7 @@ local function buildMenu()
 
 	local frame = Instance.new("Frame")
 	frame.Size = UDim2.fromOffset(PANEL_W, PANEL_H)
-	frame.Position = UDim2.fromOffset(26, 96)
+	frame.Position = UDim2.fromOffset(26, 88)
 	frame.BackgroundColor3 = THEME.panel
 	frame.BorderSizePixel = 0
 	frame.ClipsDescendants = true
@@ -1087,7 +1150,7 @@ local function buildMenu()
 	stroke.Transparency = 0.1
 	stroke.Parent = frame
 
-	-- snow layer sits above the panel background, below the rows
+	-- snow drifts behind the rows
 	local snowLayer = Instance.new("Frame")
 	snowLayer.Size = UDim2.new(1, 0, 1, 0)
 	snowLayer.BackgroundTransparency = 1
@@ -1096,11 +1159,11 @@ local function buildMenu()
 	snowLayer.Parent = frame
 
 	for i = 1, SNOW_COUNT do
-		local size = 2 + math.random() * 2
+		local size = 2 + math.random() * 1.8
 		local flake = Instance.new("Frame")
 		flake.Size = UDim2.fromOffset(size, size)
 		flake.BackgroundColor3 = Color3.fromRGB(240, 248, 255)
-		flake.BackgroundTransparency = 0.35 + math.random() * 0.4
+		flake.BackgroundTransparency = 0.45 + math.random() * 0.3
 		flake.BorderSizePixel = 0
 		flake.ZIndex = 2
 		flake.Parent = snowLayer
@@ -1111,60 +1174,63 @@ local function buildMenu()
 			frame = flake,
 			x = math.random() * PANEL_W,
 			y = math.random() * PANEL_H,
-			speed = 8 + math.random() * 16,
-			drift = 5 + math.random() * 9,
+			speed = 8 + math.random() * 14,
+			drift = 5 + math.random() * 8,
 			phase = math.random() * math.pi * 2,
 		}
 	end
 
 	-- title bar
 	local title = Instance.new("TextButton")
-	title.Size = UDim2.new(1, 0, 0, 40)
+	title.Size = UDim2.new(1, 0, 0, 44)
 	title.BackgroundColor3 = THEME.titleBar
-	title.BackgroundTransparency = 0.15
 	title.BorderSizePixel = 0
 	title.Text = ""
 	title.AutoButtonColor = false
 	title.ZIndex = 4
 	title.Parent = frame
 
-	local logo = newLabel(title, "â„", 18, THEME.accent, true)
-	logo.Position = UDim2.fromOffset(14, 0)
-	logo.Size = UDim2.fromOffset(26, 40)
+	local badge = newLabel(title, "FB", 10, Color3.fromRGB(6, 8, 12), true, Enum.TextXAlignment.Center)
+	badge.Size = UDim2.fromOffset(24, 24)
+	badge.Position = UDim2.fromOffset(14, 10)
+	badge.BackgroundTransparency = 0
+	badge.BackgroundColor3 = THEME.accent
+	badge.ZIndex = 6
+	local badgeCorner = Instance.new("UICorner")
+	badgeCorner.CornerRadius = UDim.new(0, 7)
+	badgeCorner.Parent = badge
 
-	local name = newLabel(title, "FROSTBYTE", 15, THEME.text, true)
-	name.Position = UDim2.fromOffset(42, 0)
-	name.Size = UDim2.fromOffset(140, 40)
+	local name = newLabel(title, "FROSTBYTE", 14, THEME.text, true)
+	name.Position = UDim2.fromOffset(46, 0)
+	name.Size = UDim2.fromOffset(150, 44)
 
 	local versionLabel = newLabel(title, "v" .. VERSION, 9.5, THEME.muted)
-	versionLabel.Position = UDim2.fromOffset(146, 0)
-	versionLabel.Size = UDim2.fromOffset(60, 40)
+	versionLabel.Position = UDim2.fromOffset(150, 0)
+	versionLabel.Size = UDim2.fromOffset(60, 44)
 
 	local close = Instance.new("TextButton")
 	close.Size = UDim2.fromOffset(26, 26)
 	close.AnchorPoint = Vector2.new(1, 0.5)
-	close.Position = UDim2.new(1, -10, 0.5, 0)
-	close.BackgroundColor3 = THEME.rowHover
-	close.Text = "âœ•"
+	close.Position = UDim2.new(1, -12, 0.5, 0)
+	close.BackgroundColor3 = THEME.row
+	close.Text = "X"
 	close.Font = Enum.Font.GothamBold
-	close.TextSize = 12
+	close.TextSize = 11
 	close.TextColor3 = THEME.muted
 	close.BorderSizePixel = 0
 	close.AutoButtonColor = false
 	close.ZIndex = 5
 	close.Parent = title
-	pcall(function()
-		local c = Instance.new("UICorner")
-		c.CornerRadius = UDim.new(0, 6)
-		c.Parent = close
-	end)
+	local closeCorner = Instance.new("UICorner")
+	closeCorner.CornerRadius = UDim.new(0, 7)
+	closeCorner.Parent = close
 	close.MouseButton1Click:Connect(function()
 		setMenuOpen(false)
 	end)
 
 	-- tabs
 	local tabBar = Instance.new("Frame")
-	tabBar.Position = UDim2.fromOffset(10, 46)
+	tabBar.Position = UDim2.fromOffset(10, 52)
 	tabBar.Size = UDim2.new(1, -20, 0, 30)
 	tabBar.BackgroundTransparency = 1
 	tabBar.ZIndex = 4
@@ -1188,7 +1254,7 @@ local function buildMenu()
 		tab.ZIndex = 5
 		tab.Parent = tabBar
 		local c = Instance.new("UICorner")
-		c.CornerRadius = UDim.new(0, 6)
+		c.CornerRadius = UDim.new(0, 7)
 		c.Parent = tab
 		tab.MouseButton1Click:Connect(function()
 			selectTab(def.key)
@@ -1196,13 +1262,13 @@ local function buildMenu()
 		menu.tabs[def.key] = tab
 
 		local content = Instance.new("ScrollingFrame")
-		content.Position = UDim2.fromOffset(10, 82)
-		content.Size = UDim2.new(1, -20, 1, -110)
+		content.Position = UDim2.fromOffset(10, 90)
+		content.Size = UDim2.new(1, -20, 1, -118)
 		content.BackgroundTransparency = 1
 		content.BorderSizePixel = 0
 		content.ScrollBarThickness = 3
 		content.ScrollBarImageColor3 = THEME.border
-		content.ScrollBarImageTransparency = 0.3
+		content.ScrollBarImageTransparency = 0.25
 		content.AutomaticCanvasSize = Enum.AutomaticSize.Y
 		content.CanvasSize = UDim2.new(0, 0, 0, 0)
 		content.ScrollingDirection = Enum.ScrollingDirection.Y
@@ -1210,21 +1276,20 @@ local function buildMenu()
 		content.ZIndex = 3
 		content.Parent = frame
 		local list = Instance.new("UIListLayout")
-		list.Padding = UDim.new(0, 4)
+		list.Padding = UDim.new(0, 5)
 		list.Parent = content
 		menu.contents[def.key] = content
 	end
 
-	local footer = newLabel(frame, "", 9.5, THEME.muted)
+	local footer = newLabel(frame, "", 9.5, THEME.muted, false, Enum.TextXAlignment.Center)
 	footer.AnchorPoint = Vector2.new(0, 1)
-	footer.Position = UDim2.new(0, 14, 1, -9)
+	footer.Position = UDim2.new(0, 14, 1, -16)
 	footer.Size = UDim2.new(1, -28, 0, 14)
 	footer.ZIndex = 5
 	menu.footer = footer
 
 	menu.gui = gui
 	menu.frame = frame
-	menu.title = title
 
 	---------------------------- rows
 
@@ -1282,6 +1347,7 @@ local function buildMenu()
 	addHeader("aim", "Tuning")
 	addRow("aim", { kind = "stepper", label = "Aim FOV", key = "aim_fov", min = 40, max = 400, step = 10, suffix = " px" })
 	addRow("aim", { kind = "stepper", label = "Smoothing", key = "aim_smooth", min = 2, max = 30, step = 1 })
+	addRow("aim", { kind = "stepper", label = "Max turn", key = "aim_maxspeed", min = 120, max = 1440, step = 60 })
 	addRow("aim", { kind = "stepper", label = "Velocity lead", key = "aim_prediction", min = 0, max = 0.25, step = 0.01, decimals = 2, suffix = " s" })
 
 	addHeader("more", "Range")
@@ -1590,7 +1656,7 @@ RunService.RenderStepped:Connect(function(dt)
 	if bridgeLine then
 		bridgeLine.Text = bridgeOnline and "bridge: linked" or "bridge: local menu (RShift)"
 		bridgeLine.Position = Vector2.new(16, 30)
-		bridgeLine.Color = bridgeOnline and Color3.fromRGB(110, 231, 183) or Color3.fromRGB(148, 190, 233)
+		bridgeLine.Color = bridgeOnline and Color3.fromRGB(140, 220, 190) or Color3.fromRGB(150, 175, 200)
 		bridgeLine.Visible = truthy(cfg.watermark)
 	end
 	if statusLine then
