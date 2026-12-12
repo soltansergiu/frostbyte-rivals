@@ -1,5 +1,5 @@
 -- Frostbyte :: Rivals suite
--- Version 1.12.0
+-- Version 1.13.0
 -- Live config bridge: http://127.0.0.1:7823/config
 -- In-game menu: RightShift (works standalone, no desktop app needed)
 -- Requires an executor with HttpGet (all mainstream ones have it).
@@ -7,7 +7,7 @@
 -- Silent aim uses executor metamethod hooks (hookmetamethod / getrawmetatable).
 
 local BRIDGE_URL = "http://127.0.0.1:7823"
-local VERSION = "1.12.0"
+local VERSION = "1.13.0"
 local CONFIG_TICK = 0.75
 
 print("[Frostbyte] boot v" .. VERSION)
@@ -38,6 +38,7 @@ local DEFAULTS = {
 	fire_snap = 1,
 	lock_aim = 1,
 	bots = 1,
+	bulletcatch = 1,
 	teamcheck = 1,
 	wallcheck = 1,
 	silent_wallcheck = 0,
@@ -181,7 +182,6 @@ do
 end
 
 local visuals = {}
-local npcVisuals = {}
 local fovCircle = nil
 local watermarkLine = nil
 local bridgeLine = nil
@@ -303,9 +303,14 @@ if not hasDrawing then
 		label.TextSize = 13
 		label.TextColor3 = Color3.fromRGB(125, 211, 252)
 		label.TextXAlignment = Enum.TextXAlignment.Left
-		label.Text = "Frostbyte: no Drawing support in this executor - aim works, ESP needs Drawing."
+		label.Text = "no Drawing support in this executor - aim works, ESP needs Drawing"
 		label.Parent = notice
 		notice.Parent = playerGui
+		task.delay(8, function()
+			if notice.Parent then
+				notice:Destroy()
+			end
+		end)
 	end
 end
 
@@ -558,6 +563,7 @@ end
 ----------------------------------------------------------------------
 local silentState = {
 	ready = false,
+	namecallOk = false,
 	active = false,
 	hits = 0,
 	targetPos = nil,
@@ -793,6 +799,7 @@ local function installSilentHooks()
 			return oldNamecallRef(self, ...)
 		end)
 		silentState.ready = true
+		silentState.namecallOk = type(getnamecallmethod) == "function"
 		return true
 	end
 
@@ -823,6 +830,7 @@ local function installSilentHooks()
 		end
 		setreadonly(mt, true)
 		silentState.ready = true
+		silentState.namecallOk = true
 		return true
 	end
 
@@ -838,10 +846,51 @@ do
 			executor = identifyexecutor()
 		end
 	end)
-	print(string.format("[Frostbyte] v%s loaded - silent hooks %s - executor %s", VERSION, silentState.ready and "READY" or "BLOCKED", executor))
+	print(string.format("[Frostbyte] v%s loaded - index hook %s - namecall %s - executor %s",
+		VERSION,
+		silentState.ready and "READY" or "BLOCKED",
+		silentState.namecallOk and "READY" or "BLOCKED",
+		executor))
 	if not silentState.ready then
-		warn("[Frostbyte] this executor does not allow hookmetamethod; silent aim cannot bend shots here")
+		warn("[Frostbyte] hookmetamethod unavailable; silent aim cannot bend shots here")
+	elseif not silentState.namecallOk then
+		warn("[Frostbyte] getnamecallmethod unavailable; remote rewriting is off")
 	end
+end
+
+-- one short on-screen line only when a hook is missing, auto-clears
+local function hookToast(text)
+	local playerGui = LocalPlayer:FindFirstChildOfClass("PlayerGui")
+	if playerGui == nil then
+		return
+	end
+	local gui = Instance.new("ScreenGui")
+	gui.Name = "FrostbyteHookNotice"
+	gui.ResetOnSpawn = false
+	gui.IgnoreGuiInset = true
+	gui.DisplayOrder = 90
+	local label = Instance.new("TextLabel")
+	label.Size = UDim2.fromOffset(520, 22)
+	label.Position = UDim2.fromOffset(16, 16)
+	label.BackgroundTransparency = 1
+	label.Font = Enum.Font.GothamBold
+	label.TextSize = 13
+	label.TextColor3 = Color3.fromRGB(255, 196, 120)
+	label.TextXAlignment = Enum.TextXAlignment.Left
+	label.Text = text
+	label.Parent = gui
+	gui.Parent = playerGui
+	task.delay(7, function()
+		if gui.Parent then
+			gui:Destroy()
+		end
+	end)
+end
+
+if not silentState.ready then
+	hookToast("silent aim off - executor blocks hooks")
+elseif not silentState.namecallOk then
+	hookToast("remote rewrite off - executor lacks getnamecallmethod")
 end
 
 local function updateSilent(camera, center)
@@ -1557,6 +1606,7 @@ local function buildMenu()
 	addRow("aim", { kind = "toggle", label = "Fire snap", key = "fire_snap" })
 	addRow("aim", { kind = "toggle", label = "Lock aim", key = "lock_aim" })
 	addRow("aim", { kind = "toggle", label = "Target bots", key = "bots" })
+	addRow("aim", { kind = "toggle", label = "Bullet catch", key = "bulletcatch" })
 	addRow("aim", {
 		kind = "action",
 		label = "Silent trigger",
@@ -1604,6 +1654,13 @@ local function buildMenu()
 		label = "Silent hooks",
 		text = function()
 			return silentState.ready and "ready" or "blocked"
+		end,
+	})
+	addRow("more", {
+		kind = "info",
+		label = "Remote hooks",
+		text = function()
+			return silentState.namecallOk and "ready" or "blocked"
 		end,
 	})
 	addRow("more", {
@@ -1832,12 +1889,6 @@ terminate = function()
 		end
 	end
 	visuals = {}
-	for _, objects in pairs(npcVisuals) do
-		for _, object in pairs(objects) do
-			removeObject(object)
-		end
-	end
-	npcVisuals = {}
 
 	for _, highlight in pairs(chams) do
 		pcall(function() highlight:Destroy() end)
@@ -1954,6 +2005,71 @@ end
 -- Frame loops
 -- camera work runs after the game's camera update so it is not overwritten
 ----------------------------------------------------------------------
+local caughtParts = setmetatable({}, { __mode = "k" })
+
+-- redirect live projectiles toward the target on the fire frame
+local function catchProjectiles(camera)
+	if not truthy(cfg.bulletcatch) or not truthy(cfg.silent) then
+		return
+	end
+	if silentState.targetPos == nil then
+		return
+	end
+	if not UserInputService:IsMouseButtonPressed(Enum.UserInputType.MouseButton1) then
+		return
+	end
+
+	local origin = camera.CFrame.Position
+	local unit = aimedUnit(origin, "projectile")
+	if unit == nil then
+		return
+	end
+
+	local localCharacter = LocalPlayer.Character
+	local scanned = 0
+	local function consider(part)
+		scanned = scanned + 1
+		if scanned > 260 then
+			return
+		end
+		if caughtParts[part] or not part:IsA("BasePart") or part.Anchored then
+			return
+		end
+		local velocity = part.AssemblyLinearVelocity
+		local speed = velocity.Magnitude
+		if speed <= 15 then
+			return
+		end
+		if part.Parent == localCharacter then
+			return
+		end
+		if part.Parent ~= nil and Players:GetPlayerFromCharacter(part.Parent) == LocalPlayer then
+			return
+		end
+		if (part.Position - origin).Magnitude > 140 then
+			return
+		end
+		caughtParts[part] = true
+		part.AssemblyLinearVelocity = unit * speed
+		part.AssemblyAngularVelocity = Vector3.new()
+	end
+
+	for _, child in ipairs(Workspace:GetChildren()) do
+		if child:IsA("BasePart") then
+			consider(child)
+		elseif child:IsA("Model") or child:IsA("Folder") then
+			for _, inner in ipairs(child:GetChildren()) do
+				if scanned > 260 then
+					break
+				end
+				if inner:IsA("BasePart") then
+					consider(inner)
+				end
+			end
+		end
+	end
+end
+
 RunService:BindToRenderStep("FrostbyteCamera", Enum.RenderPriority.Camera.Value + 1, function(dt)
 	local camera = Workspace.CurrentCamera
 	if camera == nil then
@@ -1963,71 +2079,11 @@ RunService:BindToRenderStep("FrostbyteCamera", Enum.RenderPriority.Camera.Value 
 	local center = Vector2.new(viewport.X / 2, viewport.Y / 2)
 	updateSilent(camera, center)
 	updateAim(camera, center, dt)
+	pcall(catchProjectiles, camera)
 end)
 
 local frameAccumulator = 0
 local espFrame = false
-
-local function updateBotVisuals(camera)
-	if not hasDrawing or not truthy(cfg.esp) or not truthy(cfg.bots) then
-		return
-	end
-	local maxDist = tonumber(cfg.max_dist) or 500
-
-	for _, npc in ipairs(npcCache) do
-		local head = npc.part
-		local drawn = false
-		local v = npcVisuals[npc.model]
-		if v == nil then
-			v = createVisuals()
-			if v == nil then
-				break
-			end
-			npcVisuals[npc.model] = v
-		end
-
-		if head and head.Parent and head:IsA("BasePart") then
-			local distance = (camera.CFrame.Position - head.Position).Magnitude
-			local top = head.Position + Vector3.new(0, 0.4, 0)
-			local bottom = head.Position - Vector3.new(0, 2.4, 0)
-			local topPoint, topOn = camera:WorldToViewportPoint(top)
-			local bottomPoint, bottomOn = camera:WorldToViewportPoint(bottom)
-
-			if distance <= maxDist and topPoint.Z > 0 and bottomPoint.Z > 0 and topOn and bottomOn then
-				local height = math.abs(bottomPoint.Y - topPoint.Y)
-				if height > 4 then
-					local width = height * 0.55
-					local x = topPoint.X - width / 2
-					v.box.Position = Vector2.new(x, topPoint.Y)
-					v.box.Size = Vector2.new(width, height)
-					v.box.Color = Color3.fromRGB(196, 166, 255)
-					v.box.Visible = truthy(cfg.boxes)
-
-					v.nameText.Text = "DUMMY"
-					v.nameText.Position = Vector2.new(topPoint.X, topPoint.Y - 20)
-					v.nameText.Color = Color3.fromRGB(214, 197, 255)
-					v.nameText.Visible = truthy(cfg.names)
-
-					v.distText.Text = string.format("%d m", math.floor(distance))
-					v.distText.Position = Vector2.new(topPoint.X, topPoint.Y + height + 2)
-					v.distText.Visible = truthy(cfg.distance)
-
-					v.hpBg.Visible = false
-					v.hpFill.Visible = false
-					drawn = true
-				end
-			end
-		end
-
-		if not drawn then
-			v.box.Visible = false
-			v.nameText.Visible = false
-			v.distText.Visible = false
-			v.hpBg.Visible = false
-			v.hpFill.Visible = false
-		end
-	end
-end
 
 renderConn = RunService.RenderStepped:Connect(function(dt)
 	local camera = Workspace.CurrentCamera
@@ -2040,7 +2096,6 @@ renderConn = RunService.RenderStepped:Connect(function(dt)
 		for _, player in ipairs(Players:GetPlayers()) do
 			updatePlayerVisuals(player, camera)
 		end
-		updateBotVisuals(camera)
 	end
 
 	if menu.open then
