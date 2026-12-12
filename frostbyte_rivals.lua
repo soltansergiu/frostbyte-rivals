@@ -1,5 +1,5 @@
 -- Frostbyte :: Rivals suite
--- Version 1.11.0
+-- Version 1.12.0
 -- Live config bridge: http://127.0.0.1:7823/config
 -- In-game menu: RightShift (works standalone, no desktop app needed)
 -- Requires an executor with HttpGet (all mainstream ones have it).
@@ -7,8 +7,10 @@
 -- Silent aim uses executor metamethod hooks (hookmetamethod / getrawmetatable).
 
 local BRIDGE_URL = "http://127.0.0.1:7823"
-local VERSION = "1.11.0"
+local VERSION = "1.12.0"
 local CONFIG_TICK = 0.75
+
+print("[Frostbyte] boot v" .. VERSION)
 
 local Players = game:GetService("Players")
 local RunService = game:GetService("RunService")
@@ -30,7 +32,7 @@ local DEFAULTS = {
 	health = 1,
 	chams = 0,
 	fullbright = 0,
-	watermark = 1,
+	watermark = 0,
 	aim = 0,
 	silent = 1,
 	fire_snap = 1,
@@ -209,14 +211,7 @@ local function initOverlay()
 		fovCircle.Transparency = 0.3
 		fovCircle.Visible = false
 
-		watermarkLine = Drawing.new("Text")
-		watermarkLine.Center = false
-		watermarkLine.Outline = true
-		watermarkLine.OutlineColor = Color3.fromRGB(0, 0, 0)
-		watermarkLine.Size = 14
-		watermarkLine.Font = 2
-		watermarkLine.Color = Color3.fromRGB(240, 248, 255)
-		watermarkLine.Visible = false
+		watermarkLine = nil
 
 		bridgeLine = Drawing.new("Text")
 		bridgeLine.Center = false
@@ -410,29 +405,36 @@ local function refreshNpcs()
 		return
 	end
 	local now = os.clock()
-	if now - npcClock < 0.75 then
+	if now - npcClock < 2.0 then
 		return
 	end
 	npcClock = now
 
 	local list = {}
-	local scanned = 0
 	local localCharacter = LocalPlayer.Character
-	for _, instance in ipairs(Workspace:GetDescendants()) do
-		scanned = scanned + 1
-		if scanned > 8000 then
-			break
-		end
-		if instance:IsA("Model") and instance ~= localCharacter then
-			local owner = Players:GetPlayerFromCharacter(instance)
-			if owner == nil then
-				local part = findRigHead(instance)
-				if part then
-					list[#list + 1] = {
-						model = instance,
-						part = part,
-						humanoid = instance:FindFirstChildOfClass("Humanoid"),
-					}
+	-- bounded breadth-first walk: shallow parts of the tree only, so big maps stay cheap
+	local queue = { Workspace }
+	local index = 1
+	local scanned = 0
+	while index <= #queue and scanned < 1200 and #list < 64 do
+		local node = queue[index]
+		index = index + 1
+		for _, child in ipairs(node:GetChildren()) do
+			scanned = scanned + 1
+			if scanned > 1200 then
+				break
+			end
+			queue[#queue + 1] = child
+			if child:IsA("Model") and child ~= localCharacter then
+				if Players:GetPlayerFromCharacter(child) == nil then
+					local part = findRigHead(child)
+					if part then
+						list[#list + 1] = {
+							model = child,
+							part = part,
+							humanoid = child:FindFirstChildOfClass("Humanoid"),
+						}
+					end
 				end
 			end
 		end
@@ -498,10 +500,8 @@ local function pickSilent(camera, center)
 				if point.Z > 0 and onScreen then
 					local delta = (Vector2.new(point.X, point.Y) - center).Magnitude
 					if delta <= fov and delta < bestScore then
-						if not truthy(cfg.silent_wallcheck) or canSee(part) then
-							best = part
-							bestScore = delta
-						end
+						best = part
+						bestScore = delta
 					end
 				end
 			end
@@ -521,6 +521,11 @@ local function pickSilent(camera, center)
 				end
 			end
 		end
+	end
+
+	-- one visibility test, on the winner only
+	if best ~= nil and truthy(cfg.silent_wallcheck) and not canSee(best) then
+		return nil
 	end
 
 	return best
@@ -826,80 +831,6 @@ end
 
 pcall(installSilentHooks)
 
-----------------------------------------------------------------------
--- Module-level hooks (Rivals resolves hitscan inside its own modules)
-----------------------------------------------------------------------
-local moduleHooks = { count = 0, scanned = 0 }
-
-local function installModuleHooks()
-	if type(hookfunction) ~= "function" or type(newcclosure) ~= "function" then
-		return
-	end
-
-	local names = {
-		Raycast = true,
-		Bulletcast = true,
-		PierceBulletcast = true,
-		Cast = true,
-		CastRay = true,
-		GetHitTarget = true,
-	}
-	local replicated = game:GetService("ReplicatedStorage")
-	local hooked = 0
-
-	local function tryHook(target, key, container)
-		if type(target[key]) ~= "function" or hooked >= 12 then
-			return
-		end
-		local original = nil
-		local ok = pcall(function()
-			local wrapper = function(...)
-				if silentState.active
-					and UserInputService:IsMouseButtonPressed(Enum.UserInputType.MouseButton1) then
-					local rewritten = rewriteShotArgs("module:" .. tostring(key), ...)
-					if rewritten ~= nil then
-						return original(table.unpack(rewritten, 1, rewritten.n))
-					end
-				end
-				return original(...)
-			end
-			original = hookfunction(target[key], newcclosure(wrapper))
-		end)
-		if ok and original ~= nil then
-			hooked = hooked + 1
-			print(string.format("[Frostbyte] module hook: %s.%s", tostring(container), key))
-		end
-	end
-
-	for _, instance in ipairs(replicated:GetDescendants()) do
-		if hooked >= 12 or moduleHooks.scanned >= 40 then
-			break
-		end
-		if instance:IsA("ModuleScript") then
-			moduleHooks.scanned = moduleHooks.scanned + 1
-			local ok, module = pcall(require, instance)
-			if ok and type(module) == "table" then
-				for key, value in pairs(module) do
-					if type(value) == "function" and names[key] then
-						tryHook(module, key, instance.Name)
-					elseif type(value) == "table" then
-						for nestedKey, nestedValue in pairs(value) do
-							if type(nestedValue) == "function" and names[nestedKey] then
-								tryHook(value, nestedKey, instance.Name .. "." .. tostring(key))
-							end
-						end
-					end
-				end
-			end
-		end
-	end
-
-	moduleHooks.count = hooked
-	print(string.format("[Frostbyte] module hooks installed: %d (modules scanned: %d)", hooked, moduleHooks.scanned))
-end
-
-pcall(installModuleHooks)
-
 do
 	local executor = "unknown"
 	pcall(function()
@@ -918,7 +849,7 @@ local function updateSilent(camera, center)
 	silentState.targetPos = nil
 	silentState.targetPart = nil
 
-	if not truthy(cfg.silent) or not silentState.ready then
+	if not truthy(cfg.silent) then
 		return
 	end
 
@@ -963,18 +894,10 @@ local function lockAim(camera, center)
 		return false
 	end
 
+	-- reuse the target picked once per frame in updateSilent
 	local target = silentState.targetPos
 	if target == nil then
-		local head = pickSilent(camera, center)
-		if head == nil then
-			return false
-		end
-		target = head.Position
-		local prediction = tonumber(cfg.aim_prediction) or 0
-		if prediction > 0 then
-			local velocity = head.AssemblyLinearVelocity or Vector3.new()
-			target = target + velocity * prediction
-		end
+		return false
 	end
 
 	local origin = camera.CFrame.Position
@@ -998,16 +921,7 @@ local function fireSnap(camera, center)
 
 	local target = silentState.targetPos
 	if target == nil then
-		local head = pickSilent(camera, center)
-		if head == nil then
-			return false
-		end
-		target = head.Position
-		local prediction = tonumber(cfg.aim_prediction) or 0
-		if prediction > 0 then
-			local velocity = head.AssemblyLinearVelocity or Vector3.new()
-			target = target + velocity * prediction
-		end
+		return false
 	end
 
 	local origin = camera.CFrame.Position
@@ -1114,12 +1028,11 @@ local function updateAim(camera, center, dt)
 end
 
 ----------------------------------------------------------------------
--- In-game menu (black + snow)
+-- In-game menu (clean dark panel)
 ----------------------------------------------------------------------
 local MENU_KEY = Enum.KeyCode.RightShift
 local PANEL_W = 352
 local PANEL_H = 500
-local SNOW_COUNT = 16
 
 local THEME = {
 	panel = Color3.fromRGB(6, 8, 12),
@@ -1145,7 +1058,6 @@ local menu = {
 	contents = {},
 	rows = {},
 	footer = nil,
-	snow = {},
 	open = false,
 	built = false,
 	tab = "visuals",
@@ -1537,36 +1449,6 @@ local function buildMenu()
 	stroke.Transparency = 0.1
 	stroke.Parent = frame
 
-	-- snow drifts behind the rows
-	local snowLayer = Instance.new("Frame")
-	snowLayer.Size = UDim2.new(1, 0, 1, 0)
-	snowLayer.BackgroundTransparency = 1
-	snowLayer.ClipsDescendants = true
-	snowLayer.ZIndex = 2
-	snowLayer.Parent = frame
-
-	for i = 1, SNOW_COUNT do
-		local size = 2 + math.random() * 1.8
-		local flake = Instance.new("Frame")
-		flake.Size = UDim2.fromOffset(size, size)
-		flake.BackgroundColor3 = Color3.fromRGB(240, 248, 255)
-		flake.BackgroundTransparency = 0.45 + math.random() * 0.3
-		flake.BorderSizePixel = 0
-		flake.ZIndex = 2
-		flake.Parent = snowLayer
-		local c = Instance.new("UICorner")
-		c.CornerRadius = UDim.new(1, 0)
-		c.Parent = flake
-		menu.snow[#menu.snow + 1] = {
-			frame = flake,
-			x = math.random() * PANEL_W,
-			y = math.random() * PANEL_H,
-			speed = 8 + math.random() * 14,
-			drift = 5 + math.random() * 8,
-			phase = math.random() * math.pi * 2,
-		}
-	end
-
 	-- title bar
 	local title = Instance.new("TextButton")
 	title.Size = UDim2.new(1, 0, 0, 44)
@@ -1576,24 +1458,6 @@ local function buildMenu()
 	title.AutoButtonColor = false
 	title.ZIndex = 4
 	title.Parent = frame
-
-	local badge = newLabel(title, "FB", 10, Color3.fromRGB(6, 8, 12), true, Enum.TextXAlignment.Center)
-	badge.Size = UDim2.fromOffset(24, 24)
-	badge.Position = UDim2.fromOffset(14, 10)
-	badge.BackgroundTransparency = 0
-	badge.BackgroundColor3 = THEME.accent
-	badge.ZIndex = 6
-	local badgeCorner = Instance.new("UICorner")
-	badgeCorner.CornerRadius = UDim.new(0, 7)
-	badgeCorner.Parent = badge
-
-	local name = newLabel(title, "FROSTBYTE", 14, THEME.text, true)
-	name.Position = UDim2.fromOffset(46, 0)
-	name.Size = UDim2.fromOffset(150, 44)
-
-	local versionLabel = newLabel(title, "v" .. VERSION, 9.5, THEME.muted)
-	versionLabel.Position = UDim2.fromOffset(150, 0)
-	versionLabel.Size = UDim2.fromOffset(60, 44)
 
 	local close = Instance.new("TextButton")
 	close.Size = UDim2.fromOffset(26, 26)
@@ -1787,13 +1651,6 @@ local function buildMenu()
 		end,
 	})
 
-	addRow("more", {
-		kind = "info",
-		label = "Module hooks",
-		text = function()
-			return string.format("%d / %d scanned", moduleHooks.count, moduleHooks.scanned)
-		end,
-	})
 	addRow("more", {
 		kind = "info",
 		label = "Bots found",
@@ -2109,6 +1966,7 @@ RunService:BindToRenderStep("FrostbyteCamera", Enum.RenderPriority.Camera.Value 
 end)
 
 local frameAccumulator = 0
+local espFrame = false
 
 local function updateBotVisuals(camera)
 	if not hasDrawing or not truthy(cfg.esp) or not truthy(cfg.bots) then
@@ -2177,10 +2035,13 @@ renderConn = RunService.RenderStepped:Connect(function(dt)
 		return
 	end
 
-	for _, player in ipairs(Players:GetPlayers()) do
-		updatePlayerVisuals(player, camera)
+	espFrame = not espFrame
+	if espFrame then
+		for _, player in ipairs(Players:GetPlayers()) do
+			updatePlayerVisuals(player, camera)
+		end
+		updateBotVisuals(camera)
 	end
-	updateBotVisuals(camera)
 
 	if menu.open then
 		pcall(function()
@@ -2192,22 +2053,6 @@ renderConn = RunService.RenderStepped:Connect(function(dt)
 			end
 		end)
 
-		local time = os.clock()
-		for _, flake in ipairs(menu.snow) do
-			flake.y = flake.y + flake.speed * dt
-			flake.x = flake.x + math.sin(time * 0.8 + flake.phase) * flake.drift * dt
-			if flake.y > PANEL_H then
-				flake.y = -4
-				flake.x = math.random() * PANEL_W
-			end
-			if flake.x < -4 then
-				flake.x = PANEL_W + 2
-			elseif flake.x > PANEL_W + 4 then
-				flake.x = -2
-			end
-			flake.frame.Position = UDim2.fromOffset(flake.x, flake.y)
-		end
-
 		menu.refreshClock = menu.refreshClock + dt
 		if menu.refreshClock >= 0.2 then
 			menu.refreshClock = 0
@@ -2216,9 +2061,7 @@ renderConn = RunService.RenderStepped:Connect(function(dt)
 	end
 
 	if watermarkLine then
-		watermarkLine.Text = string.format("FROSTBYTE  v%s", VERSION)
-		watermarkLine.Position = Vector2.new(16, 14)
-		watermarkLine.Visible = truthy(cfg.watermark)
+		watermarkLine.Visible = false
 	end
 	if bridgeLine then
 		bridgeLine.Text = bridgeOnline and "bridge: linked" or "bridge: local menu (RShift)"
@@ -2249,22 +2092,28 @@ end)
 -- Config polling
 ----------------------------------------------------------------------
 task.spawn(function()
-	task.wait(1)
-	while true do
-		if terminated then
-			break
-		end
-		local body = httpGet(BRIDGE_URL .. "/config")
-		if body then
-			parseConfig(body)
-			bridgeOnline = true
-			setFullbright(truthy(cfg.fullbright))
+	task.wait(2)
+	local failures = 0
+	while not terminated do
+		local interval = CONFIG_TICK
+		if failures < 3 then
+			local body = httpGet(BRIDGE_URL .. "/config")
+			if body then
+				parseConfig(body)
+				bridgeOnline = true
+				failures = 0
+				setFullbright(truthy(cfg.fullbright))
+			else
+				bridgeOnline = false
+				failures = failures + 1
+			end
+			if menu.open then
+				refreshMenu()
+			end
 		else
-			bridgeOnline = false
+			-- desktop bridge is not running: stop hammering the socket
+			interval = 30
 		end
-		if menu.open then
-			refreshMenu()
-		end
-		task.wait(CONFIG_TICK)
+		task.wait(interval)
 	end
 end)
