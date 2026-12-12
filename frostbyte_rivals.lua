@@ -1,5 +1,5 @@
 -- Frostbyte :: Rivals suite
--- Version 1.9.0
+-- Version 1.10.0
 -- Live config bridge: http://127.0.0.1:7823/config
 -- In-game menu: RightShift (works standalone, no desktop app needed)
 -- Requires an executor with HttpGet (all mainstream ones have it).
@@ -7,7 +7,7 @@
 -- Silent aim uses executor metamethod hooks (hookmetamethod / getrawmetatable).
 
 local BRIDGE_URL = "http://127.0.0.1:7823"
-local VERSION = "1.9.0"
+local VERSION = "1.10.0"
 local CONFIG_TICK = 0.75
 
 local Players = game:GetService("Players")
@@ -179,6 +179,7 @@ do
 end
 
 local visuals = {}
+local npcVisuals = {}
 local fovCircle = nil
 local watermarkLine = nil
 local bridgeLine = nil
@@ -381,6 +382,28 @@ end
 local npcCache = {}
 local npcClock = 0
 
+local function findRigHead(model)
+	local head = model:FindFirstChild("Head")
+	if head and head:IsA("BasePart") then
+		return head
+	end
+	for _, name in ipairs({ "UpperTorso", "Torso", "HumanoidRootPart", "Head" }) do
+		local part = model:FindFirstChild(name)
+		if part and part:IsA("BasePart") then
+			return part
+		end
+	end
+	for _, child in ipairs(model:GetChildren()) do
+		if child:IsA("Model") then
+			local nested = findRigHead(child)
+			if nested then
+				return nested
+			end
+		end
+	end
+	return nil
+end
+
 local function refreshNpcs()
 	if not truthy(cfg.bots) then
 		npcCache = {}
@@ -394,18 +417,22 @@ local function refreshNpcs()
 
 	local list = {}
 	local scanned = 0
+	local localCharacter = LocalPlayer.Character
 	for _, instance in ipairs(Workspace:GetDescendants()) do
 		scanned = scanned + 1
-		if scanned > 6000 then
+		if scanned > 8000 then
 			break
 		end
-		if instance:IsA("Model") then
-			local humanoid = instance:FindFirstChildOfClass("Humanoid")
-			local head = instance:FindFirstChild("Head")
-			if humanoid and head and humanoid.Health > 0 then
-				local owner = Players:GetPlayerFromCharacter(instance)
-				if owner == nil then
-					list[#list + 1] = { part = head, humanoid = humanoid }
+		if instance:IsA("Model") and instance ~= localCharacter then
+			local owner = Players:GetPlayerFromCharacter(instance)
+			if owner == nil then
+				local part = findRigHead(instance)
+				if part then
+					list[#list + 1] = {
+						model = instance,
+						part = part,
+						humanoid = instance:FindFirstChildOfClass("Humanoid"),
+					}
 				end
 			end
 		end
@@ -441,15 +468,13 @@ local function pickTarget(camera, center)
 	refreshNpcs()
 	for _, npc in ipairs(npcCache) do
 		local head = npc.part
-		if head.Parent ~= nil and npc.humanoid.Health > 0 then
+		if head.Parent ~= nil and (npc.humanoid == nil or npc.humanoid.Health > 0) then
 			local point, onScreen = camera:WorldToViewportPoint(head.Position)
 			if point.Z > 0 and onScreen then
 				local delta = (Vector2.new(point.X, point.Y) - center).Magnitude
 				if delta <= fov and delta < bestScore then
-					if not truthy(cfg.wallcheck) or canSee(head) then
-						best = head
-						bestScore = delta
-					end
+					best = head
+					bestScore = delta
 				end
 			end
 		end
@@ -486,15 +511,13 @@ local function pickSilent(camera, center)
 	refreshNpcs()
 	for _, npc in ipairs(npcCache) do
 		local part = npc.part
-		if part.Parent ~= nil and npc.humanoid.Health > 0 then
+		if part.Parent ~= nil and (npc.humanoid == nil or npc.humanoid.Health > 0) then
 			local point, onScreen = camera:WorldToViewportPoint(part.Position)
 			if point.Z > 0 and onScreen then
 				local delta = (Vector2.new(point.X, point.Y) - center).Magnitude
 				if delta <= fov and delta < bestScore then
-					if not truthy(cfg.silent_wallcheck) or canSee(part) then
-						best = part
-						bestScore = delta
-					end
+					best = part
+					bestScore = delta
 				end
 			end
 		end
@@ -1626,6 +1649,14 @@ local function buildMenu()
 	})
 
 	addRow("more", {
+		kind = "info",
+		label = "Bots found",
+		text = function()
+			return tostring(#npcCache)
+		end,
+	})
+
+	addRow("more", {
 		kind = "button",
 		danger = true,
 		label = "TERMINATE SCRIPT",
@@ -1798,6 +1829,12 @@ terminate = function()
 		end
 	end
 	visuals = {}
+	for _, objects in pairs(npcVisuals) do
+		for _, object in pairs(objects) do
+			removeObject(object)
+		end
+	end
+	npcVisuals = {}
 
 	for _, highlight in pairs(chams) do
 		pcall(function() highlight:Destroy() end)
@@ -1927,6 +1964,67 @@ end)
 
 local frameAccumulator = 0
 
+local function updateBotVisuals(camera)
+	if not hasDrawing or not truthy(cfg.esp) or not truthy(cfg.bots) then
+		return
+	end
+	local maxDist = tonumber(cfg.max_dist) or 500
+
+	for _, npc in ipairs(npcCache) do
+		local head = npc.part
+		local drawn = false
+		local v = npcVisuals[npc.model]
+		if v == nil then
+			v = createVisuals()
+			if v == nil then
+				break
+			end
+			npcVisuals[npc.model] = v
+		end
+
+		if head and head.Parent and head:IsA("BasePart") then
+			local distance = (camera.CFrame.Position - head.Position).Magnitude
+			local top = head.Position + Vector3.new(0, 0.4, 0)
+			local bottom = head.Position - Vector3.new(0, 2.4, 0)
+			local topPoint, topOn = camera:WorldToViewportPoint(top)
+			local bottomPoint, bottomOn = camera:WorldToViewportPoint(bottom)
+
+			if distance <= maxDist and topPoint.Z > 0 and bottomPoint.Z > 0 and topOn and bottomOn then
+				local height = math.abs(bottomPoint.Y - topPoint.Y)
+				if height > 4 then
+					local width = height * 0.55
+					local x = topPoint.X - width / 2
+					v.box.Position = Vector2.new(x, topPoint.Y)
+					v.box.Size = Vector2.new(width, height)
+					v.box.Color = Color3.fromRGB(196, 166, 255)
+					v.box.Visible = truthy(cfg.boxes)
+
+					v.nameText.Text = "DUMMY"
+					v.nameText.Position = Vector2.new(topPoint.X, topPoint.Y - 20)
+					v.nameText.Color = Color3.fromRGB(214, 197, 255)
+					v.nameText.Visible = truthy(cfg.names)
+
+					v.distText.Text = string.format("%d m", math.floor(distance))
+					v.distText.Position = Vector2.new(topPoint.X, topPoint.Y + height + 2)
+					v.distText.Visible = truthy(cfg.distance)
+
+					v.hpBg.Visible = false
+					v.hpFill.Visible = false
+					drawn = true
+				end
+			end
+		end
+
+		if not drawn then
+			v.box.Visible = false
+			v.nameText.Visible = false
+			v.distText.Visible = false
+			v.hpBg.Visible = false
+			v.hpFill.Visible = false
+		end
+	end
+end
+
 renderConn = RunService.RenderStepped:Connect(function(dt)
 	local camera = Workspace.CurrentCamera
 	if camera == nil then
@@ -1936,6 +2034,7 @@ renderConn = RunService.RenderStepped:Connect(function(dt)
 	for _, player in ipairs(Players:GetPlayers()) do
 		updatePlayerVisuals(player, camera)
 	end
+	updateBotVisuals(camera)
 
 	if menu.open then
 		pcall(function()
