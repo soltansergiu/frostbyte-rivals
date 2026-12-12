@@ -1,5 +1,5 @@
 -- Frostbyte :: Rivals suite
--- Version 1.4.0
+-- Version 1.5.0
 -- Live config bridge: http://127.0.0.1:7823/config
 -- In-game menu: RightShift (works standalone, no desktop app needed)
 -- Requires an executor with HttpGet (all mainstream ones have it).
@@ -7,7 +7,7 @@
 -- Silent aim uses executor metamethod hooks (hookmetamethod / getrawmetatable).
 
 local BRIDGE_URL = "http://127.0.0.1:7823"
-local VERSION = "1.4.0"
+local VERSION = "1.5.0"
 local CONFIG_TICK = 0.75
 
 local Players = game:GetService("Players")
@@ -40,7 +40,7 @@ local DEFAULTS = {
 	aim_key = "rmb",
 	aim_mode = "hold",
 	aim_fov = 140,
-	silent_fov = 160,
+	silent_fov = 250,
 	silent_mode = "auto",
 	aim_smooth = 12,
 	aim_maxspeed = 540,
@@ -481,6 +481,56 @@ local function aimedUnit(origin)
 	return delta.Unit
 end
 
+-- rewrite shot arguments fired at the server (origin/direction/ray/mouse target)
+local function rewriteShotArgs(...)
+	local args = table.pack(...)
+	local cam = Workspace.CurrentCamera
+	if cam == nil or silentState.targetPos == nil then
+		return nil
+	end
+
+	local origin = cam.CFrame.Position
+	local unit = aimedUnit(origin)
+	if unit == nil then
+		return nil
+	end
+
+	local mouseHit = nil
+	pcall(function()
+		mouseHit = mouse.Hit.Position
+	end)
+
+	local changed = false
+	for index = 1, args.n do
+		local value = args[index]
+		local kind = typeof(value)
+		if kind == "Vector3" then
+			local magnitude = value.Magnitude
+			if magnitude > 0.5 and magnitude < 1.5 then
+				args[index] = unit
+				changed = true
+			elseif magnitude >= 1.5 and magnitude <= 400 then
+				args[index] = unit * magnitude
+				changed = true
+			elseif mouseHit ~= nil and (value - mouseHit).Magnitude < 8 then
+				args[index] = silentState.targetPos
+				changed = true
+			end
+		elseif kind == "Ray" then
+			args[index] = Ray.new(value.Origin, unit * value.Direction.Magnitude)
+			changed = true
+		elseif kind == "CFrame" then
+			args[index] = CFrame.lookAt(value.Position, silentState.targetPos)
+			changed = true
+		end
+	end
+
+	if not changed then
+		return nil
+	end
+	return args
+end
+
 local oldIndexRef = nil
 local oldNamecallRef = nil
 
@@ -553,6 +603,15 @@ local function installSilentHooks()
 					end
 				end
 			end
+		elseif method == "FireServer" or method == "InvokeServer" then
+			-- only bend shots while the trigger is down, so other remotes stay untouched
+			local shooting = UserInputService:IsMouseButtonPressed(Enum.UserInputType.MouseButton1)
+			if shooting then
+				local rewritten = rewriteShotArgs(...)
+				if rewritten ~= nil then
+					return oldNamecallRef(self, table.unpack(rewritten, 1, rewritten.n))
+				end
+			end
 		end
 
 		return nil
@@ -611,6 +670,19 @@ local function installSilentHooks()
 end
 
 pcall(installSilentHooks)
+
+do
+	local executor = "unknown"
+	pcall(function()
+		if type(identifyexecutor) == "function" then
+			executor = identifyexecutor()
+		end
+	end)
+	print(string.format("[Frostbyte] v%s loaded - silent hooks %s - executor %s", VERSION, silentState.ready and "READY" or "BLOCKED", executor))
+	if not silentState.ready then
+		warn("[Frostbyte] this executor does not allow hookmetamethod; silent aim cannot bend shots here")
+	end
+end
 
 local function updateSilent(camera, center)
 	silentState.active = false
@@ -1378,6 +1450,19 @@ local function buildMenu()
 		label = "Bridge",
 		text = function()
 			return bridgeOnline and "linked" or "local menu"
+		end,
+	})
+	addRow("more", {
+		kind = "info",
+		label = "Executor",
+		text = function()
+			local name = "unknown"
+			pcall(function()
+				if type(identifyexecutor) == "function" then
+					name = identifyexecutor()
+				end
+			end)
+			return name
 		end,
 	})
 
