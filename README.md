@@ -31,4 +31,4 @@ Mouse: click rows, `-` / `+` on sliders, drag the title bar. Keyboard: `Up` / `D
 - If the More tab says `Silent hooks: blocked`, your executor won't allow `hookmetamethod` / `getrawmetatable` — camera aim assist still works.
 - Silent aim suits hitscan weapons. Projectile weapons still need velocity lead (`Velocity lead` row on the Aim tab).
 - The suite also pairs with the **Frostbyte desktop app** (`http://127.0.0.1:7823/config`). Menu changes override the app until the script reloads.
-- Version 1.2.0
+- Version 1.3.0
