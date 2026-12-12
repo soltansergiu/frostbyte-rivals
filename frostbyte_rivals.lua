@@ -1,5 +1,5 @@
 -- Frostbyte :: Rivals suite
--- Version 1.6.0
+-- Version 1.7.0
 -- Live config bridge: http://127.0.0.1:7823/config
 -- In-game menu: RightShift (works standalone, no desktop app needed)
 -- Requires an executor with HttpGet (all mainstream ones have it).
@@ -7,7 +7,7 @@
 -- Silent aim uses executor metamethod hooks (hookmetamethod / getrawmetatable).
 
 local BRIDGE_URL = "http://127.0.0.1:7823"
-local VERSION = "1.6.0"
+local VERSION = "1.7.0"
 local CONFIG_TICK = 0.75
 
 local Players = game:GetService("Players")
@@ -33,6 +33,7 @@ local DEFAULTS = {
 	watermark = 1,
 	aim = 0,
 	silent = 1,
+	fire_snap = 1,
 	teamcheck = 1,
 	wallcheck = 1,
 	silent_wallcheck = 0,
@@ -500,21 +501,26 @@ local function rewriteShotArgs(...)
 		mouseHit = mouse.Hit.Position
 	end)
 
+	local look = cam.CFrame.LookVector
 	local changed = false
 	for index = 1, args.n do
 		local value = args[index]
 		local kind = typeof(value)
 		if kind == "Vector3" then
 			local magnitude = value.Magnitude
-			if magnitude > 0.5 and magnitude < 1.5 then
-				args[index] = unit
-				changed = true
-			elseif magnitude >= 1.5 and magnitude <= 400 then
-				args[index] = unit * magnitude
-				changed = true
-			elseif mouseHit ~= nil and (value - mouseHit).Magnitude < 8 then
+			local looksLikeHit = mouseHit ~= nil and (value - mouseHit).Magnitude < 15
+			if looksLikeHit then
 				args[index] = silentState.targetPos
 				changed = true
+			elseif magnitude > 0.5 and magnitude < 2 then
+				args[index] = unit
+				changed = true
+			elseif magnitude >= 2 and magnitude <= 500 then
+				local dot = (value / magnitude):Dot(look)
+				if dot > 0.7 then
+					args[index] = unit * magnitude
+					changed = true
+				end
 			end
 		elseif kind == "Ray" then
 			args[index] = Ray.new(value.Origin, unit * value.Direction.Magnitude)
@@ -728,12 +734,49 @@ end
 ----------------------------------------------------------------------
 local aimLock = { part = nil, untilTime = 0 }
 
+-- snap the camera onto the target on the fire frame:
+-- games build the shot from the camera, so the bullet traces the enemy with no hooks
+local function fireSnap(camera, center)
+	if not truthy(cfg.fire_snap) or not truthy(cfg.silent) then
+		return false
+	end
+	if not UserInputService:IsMouseButtonPressed(Enum.UserInputType.MouseButton1) then
+		return false
+	end
+
+	local target = silentState.targetPos
+	if target == nil then
+		local head = pickSilent(camera, center)
+		if head == nil then
+			return false
+		end
+		target = head.Position
+		local prediction = tonumber(cfg.aim_prediction) or 0
+		if prediction > 0 then
+			local velocity = head.AssemblyLinearVelocity or Vector3.new()
+			target = target + velocity * prediction
+		end
+	end
+
+	local origin = camera.CFrame.Position
+	if (target - origin).Magnitude < 0.5 then
+		return false
+	end
+
+	camera.CFrame = CFrame.lookAt(origin, target)
+	return true
+end
+
 local function updateAim(camera, center, dt)
 	if fovCircle then
 		local ringFov = truthy(cfg.silent) and (tonumber(cfg.silent_fov) or 160) or (tonumber(cfg.aim_fov) or 140)
 		fovCircle.Radius = ringFov
 		fovCircle.Position = center
 		fovCircle.Visible = hasDrawing and truthy(cfg.fovcircle) and (truthy(cfg.silent) or truthy(cfg.aim))
+	end
+
+	if fireSnap(camera, center) then
+		return
 	end
 
 	local localHumanoid = LocalPlayer.Character and LocalPlayer.Character:FindFirstChildOfClass("Humanoid")
@@ -1391,6 +1434,7 @@ local function buildMenu()
 	addRow("visuals", { kind = "toggle", label = "Watermark", key = "watermark" })
 
 	addRow("aim", { kind = "toggle", label = "Silent aim", key = "silent" })
+	addRow("aim", { kind = "toggle", label = "Fire snap", key = "fire_snap" })
 	addRow("aim", {
 		kind = "action",
 		label = "Silent trigger",
