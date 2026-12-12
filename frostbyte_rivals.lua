@@ -1,5 +1,5 @@
 -- Frostbyte :: Rivals suite
--- Version 1.7.0
+-- Version 1.8.0
 -- Live config bridge: http://127.0.0.1:7823/config
 -- In-game menu: RightShift (works standalone, no desktop app needed)
 -- Requires an executor with HttpGet (all mainstream ones have it).
@@ -7,7 +7,7 @@
 -- Silent aim uses executor metamethod hooks (hookmetamethod / getrawmetatable).
 
 local BRIDGE_URL = "http://127.0.0.1:7823"
-local VERSION = "1.7.0"
+local VERSION = "1.8.0"
 local CONFIG_TICK = 0.75
 
 local Players = game:GetService("Players")
@@ -34,6 +34,7 @@ local DEFAULTS = {
 	aim = 0,
 	silent = 1,
 	fire_snap = 1,
+	lock_aim = 1,
 	teamcheck = 1,
 	wallcheck = 1,
 	silent_wallcheck = 0,
@@ -734,6 +735,35 @@ end
 ----------------------------------------------------------------------
 local aimLock = { part = nil, untilTime = 0 }
 
+-- hard lock: camera stays on the enemy head every frame, so any shot follows it
+local function lockAim(camera, center)
+	if not truthy(cfg.lock_aim) or not truthy(cfg.silent) then
+		return false
+	end
+
+	local target = silentState.targetPos
+	if target == nil then
+		local head = pickSilent(camera, center)
+		if head == nil then
+			return false
+		end
+		target = head.Position
+		local prediction = tonumber(cfg.aim_prediction) or 0
+		if prediction > 0 then
+			local velocity = head.AssemblyLinearVelocity or Vector3.new()
+			target = target + velocity * prediction
+		end
+	end
+
+	local origin = camera.CFrame.Position
+	if (target - origin).Magnitude < 0.5 then
+		return false
+	end
+
+	camera.CFrame = CFrame.lookAt(origin, target)
+	return true
+end
+
 -- snap the camera onto the target on the fire frame:
 -- games build the shot from the camera, so the bullet traces the enemy with no hooks
 local function fireSnap(camera, center)
@@ -773,6 +803,10 @@ local function updateAim(camera, center, dt)
 		fovCircle.Radius = ringFov
 		fovCircle.Position = center
 		fovCircle.Visible = hasDrawing and truthy(cfg.fovcircle) and (truthy(cfg.silent) or truthy(cfg.aim))
+	end
+
+	if lockAim(camera, center) then
+		return
 	end
 
 	if fireSnap(camera, center) then
@@ -1435,6 +1469,7 @@ local function buildMenu()
 
 	addRow("aim", { kind = "toggle", label = "Silent aim", key = "silent" })
 	addRow("aim", { kind = "toggle", label = "Fire snap", key = "fire_snap" })
+	addRow("aim", { kind = "toggle", label = "Lock aim", key = "lock_aim" })
 	addRow("aim", {
 		kind = "action",
 		label = "Silent trigger",
