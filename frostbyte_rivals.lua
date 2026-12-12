@@ -1,5 +1,5 @@
 -- Frostbyte :: Rivals suite
--- Version 1.3.0
+-- Version 1.4.0
 -- Live config bridge: http://127.0.0.1:7823/config
 -- In-game menu: RightShift (works standalone, no desktop app needed)
 -- Requires an executor with HttpGet (all mainstream ones have it).
@@ -7,7 +7,7 @@
 -- Silent aim uses executor metamethod hooks (hookmetamethod / getrawmetatable).
 
 local BRIDGE_URL = "http://127.0.0.1:7823"
-local VERSION = "1.3.0"
+local VERSION = "1.4.0"
 local CONFIG_TICK = 0.75
 
 local Players = game:GetService("Players")
@@ -31,7 +31,7 @@ local DEFAULTS = {
 	chams = 0,
 	fullbright = 0,
 	watermark = 1,
-	aim = 1,
+	aim = 0,
 	silent = 1,
 	teamcheck = 1,
 	wallcheck = 1,
@@ -40,7 +40,8 @@ local DEFAULTS = {
 	aim_key = "rmb",
 	aim_mode = "hold",
 	aim_fov = 140,
-	silent_fov = 200,
+	silent_fov = 160,
+	silent_mode = "auto",
 	aim_smooth = 12,
 	aim_maxspeed = 540,
 	aim_prediction = 0.06,
@@ -458,9 +459,14 @@ end
 local silentState = {
 	ready = false,
 	active = false,
+	hits = 0,
 	targetPos = nil,
 	targetPart = nil,
 }
+
+local function noteRedirect()
+	silentState.hits = silentState.hits + 1
+end
 
 local function aimedUnit(origin)
 	local pos = silentState.targetPos
@@ -471,6 +477,7 @@ local function aimedUnit(origin)
 	if delta.Magnitude < 0.05 then
 		return nil
 	end
+	noteRedirect()
 	return delta.Unit
 end
 
@@ -481,8 +488,10 @@ local function installSilentHooks()
 	local indexHook = function(self, key)
 		if silentState.active and self == mouse and silentState.targetPos then
 			if key == "Hit" then
+				noteRedirect()
 				return CFrame.new(silentState.targetPos)
 			elseif key == "Target" then
+				noteRedirect()
 				return silentState.targetPart
 			elseif key == "UnitRay" then
 				local cam = Workspace.CurrentCamera
@@ -614,16 +623,12 @@ local function updateSilent(camera, center)
 
 	local localHumanoid = LocalPlayer.Character and LocalPlayer.Character:FindFirstChildOfClass("Humanoid")
 	if localHumanoid and localHumanoid.Health <= 0 then
-		silentToggle = false
 		return
 	end
 
-	local active
-	if cfg.aim_mode == "toggle" then
-		active = silentToggle
-	else
+	local active = true
+	if cfg.silent_mode == "hold" then
 		active = aimInputDown()
-		silentToggle = false
 	end
 	if not active then
 		return
@@ -653,9 +658,10 @@ local aimLock = { part = nil, untilTime = 0 }
 
 local function updateAim(camera, center, dt)
 	if fovCircle then
-		fovCircle.Radius = tonumber(cfg.aim_fov) or 140
+		local ringFov = truthy(cfg.silent) and (tonumber(cfg.silent_fov) or 160) or (tonumber(cfg.aim_fov) or 140)
+		fovCircle.Radius = ringFov
 		fovCircle.Position = center
-		fovCircle.Visible = hasDrawing and truthy(cfg.aim) and truthy(cfg.fovcircle)
+		fovCircle.Visible = hasDrawing and truthy(cfg.fovcircle) and (truthy(cfg.silent) or truthy(cfg.aim))
 	end
 
 	local localHumanoid = LocalPlayer.Character and LocalPlayer.Character:FindFirstChildOfClass("Humanoid")
@@ -838,7 +844,7 @@ local function refreshPill(row)
 	local on = truthy(cfg[row.key])
 	row.pillTrack.BackgroundColor3 = on and THEME.accent or THEME.pillOff
 	row.pillThumb.BackgroundColor3 = on and THEME.thumbOn or THEME.thumbOff
-	row.pillThumb.Position = on and UDim2.new(1, -18, 0.5, 0) or UDim2.new(0, 2, 0.5, 0)
+	row.pillThumb.Position = on and UDim2.new(0, 20, 0.5, 0) or UDim2.new(0, 2, 0.5, 0)
 end
 
 local function refreshMenu()
@@ -981,9 +987,9 @@ local function addRow(tabKey, spec)
 
 	if spec.kind == "toggle" then
 		local track = Instance.new("Frame")
-		track.Size = UDim2.fromOffset(40, 20)
-		track.AnchorPoint = Vector2.new(1, 0.5)
-		track.Position = UDim2.new(1, -12, 0.5, 0)
+		track.Size = UDim2.fromOffset(38, 18)
+		track.AnchorPoint = Vector2.new(0, 0.5)
+		track.Position = UDim2.new(1, -50, 0.5, 0)
 		track.BackgroundColor3 = THEME.pillOff
 		track.BorderSizePixel = 0
 		track.ZIndex = 6
@@ -993,7 +999,8 @@ local function addRow(tabKey, spec)
 		trackCorner.Parent = track
 
 		local thumb = Instance.new("Frame")
-		thumb.Size = UDim2.fromOffset(16, 16)
+		thumb.Size = UDim2.fromOffset(14, 14)
+		thumb.AnchorPoint = Vector2.new(0, 0.5)
 		thumb.Position = UDim2.new(0, 2, 0.5, 0)
 		thumb.BackgroundColor3 = THEME.thumbOff
 		thumb.BorderSizePixel = 0
@@ -1293,7 +1300,6 @@ local function buildMenu()
 
 	---------------------------- rows
 
-	addHeader("visuals", "Overlay")
 	addRow("visuals", { kind = "toggle", label = "ESP master", key = "esp" })
 	addRow("visuals", { kind = "toggle", label = "Boxes", key = "boxes" })
 	addRow("visuals", { kind = "toggle", label = "Names", key = "names" })
@@ -1303,9 +1309,22 @@ local function buildMenu()
 	addRow("visuals", { kind = "toggle", label = "Fullbright", key = "fullbright" })
 	addRow("visuals", { kind = "toggle", label = "Watermark", key = "watermark" })
 
-	addHeader("aim", "Targeting")
-	addRow("aim", { kind = "toggle", label = "Aim assist", key = "aim" })
 	addRow("aim", { kind = "toggle", label = "Silent aim", key = "silent" })
+	addRow("aim", {
+		kind = "action",
+		label = "Silent trigger",
+		text = function()
+			return cfg.silent_mode == "hold" and "HOLD KEY" or "AUTO"
+		end,
+		activate = function()
+			cfg.silent_mode = cfg.silent_mode == "hold" and "auto" or "hold"
+			localOverride.silent_mode = true
+		end,
+		step = function()
+			cfg.silent_mode = cfg.silent_mode == "hold" and "auto" or "hold"
+			localOverride.silent_mode = true
+		end,
+	})
 	addRow("aim", { kind = "stepper", label = "Silent FOV", key = "silent_fov", min = 25, max = 500, step = 25, suffix = " px" })
 	addRow("aim", { kind = "toggle", label = "Team check", key = "teamcheck" })
 	addRow("aim", { kind = "toggle", label = "Wall check", key = "wallcheck" })
@@ -1328,32 +1347,11 @@ local function buildMenu()
 			localOverride.aim_key = true
 		end,
 	})
-	addRow("aim", {
-		kind = "action",
-		label = "Aim mode",
-		text = function()
-			return cfg.aim_mode == "toggle" and "TOGGLE" or "HOLD"
-		end,
-		activate = function()
-			cfg.aim_mode = cfg.aim_mode == "toggle" and "hold" or "toggle"
-			localOverride.aim_mode = true
-		end,
-		step = function()
-			cfg.aim_mode = cfg.aim_mode == "toggle" and "hold" or "toggle"
-			localOverride.aim_mode = true
-		end,
-	})
 
-	addHeader("aim", "Tuning")
-	addRow("aim", { kind = "stepper", label = "Aim FOV", key = "aim_fov", min = 40, max = 400, step = 10, suffix = " px" })
-	addRow("aim", { kind = "stepper", label = "Smoothing", key = "aim_smooth", min = 2, max = 30, step = 1 })
-	addRow("aim", { kind = "stepper", label = "Max turn", key = "aim_maxspeed", min = 120, max = 1440, step = 60 })
 	addRow("aim", { kind = "stepper", label = "Velocity lead", key = "aim_prediction", min = 0, max = 0.25, step = 0.01, decimals = 2, suffix = " s" })
 
-	addHeader("more", "Range")
 	addRow("more", { kind = "stepper", label = "ESP range", key = "max_dist", min = 50, max = 1000, step = 25, suffix = " m" })
 
-	addHeader("more", "Status")
 	addRow("more", {
 		kind = "info",
 		label = "Silent hooks",
@@ -1366,6 +1364,13 @@ local function buildMenu()
 		label = "Target lock",
 		text = function()
 			return silentState.active and "on target" or "no target"
+		end,
+	})
+	addRow("more", {
+		kind = "info",
+		label = "Redirects",
+		text = function()
+			return tostring(silentState.hits)
 		end,
 	})
 	addRow("more", {
@@ -1660,11 +1665,10 @@ RunService.RenderStepped:Connect(function(dt)
 		bridgeLine.Visible = truthy(cfg.watermark)
 	end
 	if statusLine then
-		local aimState = truthy(cfg.aim) and "on" or "off"
 		local silentStateText = truthy(cfg.silent) and "on" or "off"
 		local hookText = silentState.ready and "ready" or "blocked"
 		local targetText = silentState.active and "locked" or "-"
-		statusLine.Text = string.format("aim %s  silent %s  hooks %s  target %s", aimState, silentStateText, hookText, targetText)
+		statusLine.Text = string.format("silent %s  hooks %s  target %s  redirects %d", silentStateText, hookText, targetText, silentState.hits)
 		statusLine.Position = Vector2.new(16, 45)
 		statusLine.Visible = truthy(cfg.watermark)
 	end
