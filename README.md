@@ -1,6 +1,6 @@
 # Frostbyte — Rivals suite
 
-Winter-blue ESP, aim assist and silent aim for **RIVALS** (Roblox), with a built-in in-game menu. Single file, no dependencies besides a normal executor that supports `HttpGet` and `Drawing`.
+Black-and-snow ESP, aim assist and silent aim for **RIVALS** (Roblox), with a built-in in-game menu. Single file, no dependencies besides a normal executor that supports `HttpGet` and `Drawing`.
 
 ## Load it
 
@@ -12,28 +12,23 @@ loadstring(game:HttpGet("https://raw.githubusercontent.com/soltansergiu/frostbyt
 
 ## In-game menu
 
-Press **Right Shift** to open/close the menu.
+Press **Right Shift** to open/close. Black glass panel with falling snow, three tabs, pill toggles, and stepper sliders.
 
-- Click rows to toggle them, use `-` / `+` for sliders.
-- Keyboard: `Up` / `Down` select, `Left` / `Right` adjust, `Enter` toggle.
-- Drag the title bar to move the panel.
+- **Visuals** — ESP master, boxes, names, distance, health bars, chams, fullbright, watermark.
+- **Aim** — aim assist, silent aim, silent FOV, team/wall/silent-wall checks, FOV ring, aim key, hold/toggle, aim FOV, smoothing, velocity lead.
+- **More** — ESP range, live hook/target/bridge status, reset defaults.
 
-## Features
+Mouse: click rows, `-` / `+` on sliders, drag the title bar. Keyboard: `Up` / `Down` select, `Left` / `Right` adjust, `Enter` toggle, `Esc` close.
 
-**Visuals**
-- ESP boxes, names, distance, health bars (Drawing API)
-- Chams via `Highlight` (works without Drawing)
-- Fullbright, watermark
+## Aim
 
-**Aim**
-- Smooth camera aim assist with FOV ring
-- **Silent aim** — your shots go to the target inside the silent FOV without moving the camera. Works by hooking mouse `Hit` / `Target` / `UnitRay` and player-fired `Raycast` calls (`hookmetamethod` / `getrawmetatable`).
-- Team check, wall check (separate toggle for silent aim), velocity lead
-- Aim key: RMB / LMB / E / Q / Shift / Caps, hold or toggle
+- **Aim assist** rotates the camera toward the closest visible head inside the FOV ring. Runs after the game's camera update (`BindToRenderStep` camera priority + 1) so game camera scripts can't overwrite it.
+- **Silent aim** doesn't move your view at all — it redirects the client-side hit calculation (mouse `Hit` / `Target` / `UnitRay` reads and player-fired `Raycast` / `FindPartOnRay` calls) toward the target while the key is held. Needs executor metamethod hooks.
+- The watermark status line reports `aim / silent / hooks / target` live, so you can see whether a hook is active and whether a target is locked.
 
 ## Notes
 
-- Silent aim needs executor metamethod hooks. If your executor blocks `hookmetamethod`, the toggle shows READY=no in the menu footer and only the camera aim assist works.
-- The suite also pairs with the **Frostbyte desktop app** (`http://127.0.0.1:7823/config`) for live tuning from Windows. The in-game menu works standalone; anything you change in the menu overrides the app until the script reloads.
-- RIVALS updates can change raycast paths. If silent aim stops landing, the fallback is camera aim assist plus the FOV ring.
-- Version 1.1.0
+- If the More tab says `Silent hooks: blocked`, your executor won't allow `hookmetamethod` / `getrawmetatable` — camera aim assist still works.
+- Silent aim suits hitscan weapons. Projectile weapons still need velocity lead (`Velocity lead` row on the Aim tab).
+- The suite also pairs with the **Frostbyte desktop app** (`http://127.0.0.1:7823/config`). Menu changes override the app until the script reloads.
+- Version 1.2.0
