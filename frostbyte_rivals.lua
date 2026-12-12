@@ -1,5 +1,5 @@
 -- Frostbyte :: Rivals suite
--- Version 1.10.0
+-- Version 1.11.0
 -- Live config bridge: http://127.0.0.1:7823/config
 -- In-game menu: RightShift (works standalone, no desktop app needed)
 -- Requires an executor with HttpGet (all mainstream ones have it).
@@ -7,7 +7,7 @@
 -- Silent aim uses executor metamethod hooks (hookmetamethod / getrawmetatable).
 
 local BRIDGE_URL = "http://127.0.0.1:7823"
-local VERSION = "1.10.0"
+local VERSION = "1.11.0"
 local CONFIG_TICK = 0.75
 
 local Players = game:GetService("Players")
@@ -557,13 +557,32 @@ local silentState = {
 	hits = 0,
 	targetPos = nil,
 	targetPart = nil,
+	lastEvent = "",
+	events = {},
 }
 
-local function noteRedirect()
-	silentState.hits = silentState.hits + 1
+local oldIndexRef = nil
+local oldNamecallRef = nil
+local loggedRemotes = {}
+
+local function pushEvent(tag)
+	if tag == nil then
+		return
+	end
+	silentState.lastEvent = tag
+	local events = silentState.events
+	events[#events + 1] = tag
+	while #events > 5 do
+		table.remove(events, 1)
+	end
 end
 
-local function aimedUnit(origin)
+local function noteRedirect(tag)
+	silentState.hits = silentState.hits + 1
+	pushEvent(tag)
+end
+
+local function aimedUnit(origin, tag)
 	local pos = silentState.targetPos
 	if pos == nil then
 		return nil
@@ -572,12 +591,56 @@ local function aimedUnit(origin)
 	if delta.Magnitude < 0.05 then
 		return nil
 	end
-	noteRedirect()
+	noteRedirect(tag)
 	return delta.Unit
 end
 
 -- rewrite shot arguments fired at the server (origin/direction/ray/mouse target)
-local function rewriteShotArgs(...)
+local function rewriteValue(value, ctx, depth)
+	local kind = typeof(value)
+	if kind == "Vector3" then
+		local magnitude = value.Magnitude
+		if ctx.mouseHit ~= nil and (value - ctx.mouseHit).Magnitude < 15 then
+			return silentState.targetPos, true
+		elseif magnitude > 0.5 and magnitude < 2 then
+			if (value / magnitude):Dot(ctx.look) > 0.8 then
+				return ctx.unit, true
+			end
+		elseif magnitude >= 2 and magnitude <= 600 then
+			if (value / magnitude):Dot(ctx.look) > 0.55 then
+				return ctx.unit * magnitude, true
+			end
+		end
+	elseif kind == "Ray" then
+		return Ray.new(value.Origin, ctx.unit * value.Direction.Magnitude), true
+	elseif kind == "CFrame" then
+		return CFrame.lookAt(value.Position, silentState.targetPos), true
+	elseif kind == "Instance" and value:IsA("BasePart") then
+		if ctx.mouseTarget ~= nil and value == ctx.mouseTarget and silentState.targetPart ~= nil then
+			return silentState.targetPart, true
+		end
+	elseif kind == "table" and depth < 3 then
+		local copy = nil
+		for key, inner in pairs(value) do
+			local replaced, changed = rewriteValue(inner, ctx, depth + 1)
+			if changed then
+				if copy == nil then
+					copy = {}
+					for k, v in pairs(value) do
+						copy[k] = v
+					end
+				end
+				copy[key] = replaced
+			end
+		end
+		if copy ~= nil then
+			return copy, true
+		end
+	end
+	return value, false
+end
+
+local function rewriteShotArgs(tag, ...)
 	local args = table.pack(...)
 	local cam = Workspace.CurrentCamera
 	if cam == nil or silentState.targetPos == nil then
@@ -585,68 +648,57 @@ local function rewriteShotArgs(...)
 	end
 
 	local origin = cam.CFrame.Position
-	local unit = aimedUnit(origin)
+	local unit = aimedUnit(origin, tag)
 	if unit == nil then
 		return nil
 	end
 
 	local mouseHit = nil
+	local mouseTarget = nil
 	pcall(function()
-		mouseHit = mouse.Hit.Position
+		if oldIndexRef ~= nil then
+			mouseHit = oldIndexRef(mouse, "Hit").Position
+			mouseTarget = oldIndexRef(mouse, "Target")
+		else
+			mouseHit = mouse.Hit.Position
+			mouseTarget = mouse.Target
+		end
 	end)
 
-	local look = cam.CFrame.LookVector
-	local changed = false
+	local ctx = {
+		unit = unit,
+		look = cam.CFrame.LookVector,
+		mouseHit = mouseHit,
+		mouseTarget = mouseTarget,
+	}
+	local changedAny = false
 	for index = 1, args.n do
-		local value = args[index]
-		local kind = typeof(value)
-		if kind == "Vector3" then
-			local magnitude = value.Magnitude
-			local looksLikeHit = mouseHit ~= nil and (value - mouseHit).Magnitude < 15
-			if looksLikeHit then
-				args[index] = silentState.targetPos
-				changed = true
-			elseif magnitude > 0.5 and magnitude < 2 then
-				args[index] = unit
-				changed = true
-			elseif magnitude >= 2 and magnitude <= 500 then
-				local dot = (value / magnitude):Dot(look)
-				if dot > 0.7 then
-					args[index] = unit * magnitude
-					changed = true
-				end
-			end
-		elseif kind == "Ray" then
-			args[index] = Ray.new(value.Origin, unit * value.Direction.Magnitude)
-			changed = true
-		elseif kind == "CFrame" then
-			args[index] = CFrame.lookAt(value.Position, silentState.targetPos)
-			changed = true
+		local replaced, changed = rewriteValue(args[index], ctx, 0)
+		if changed then
+			args[index] = replaced
+			changedAny = true
 		end
 	end
 
-	if not changed then
+	if not changedAny then
 		return nil
 	end
 	return args
 end
 
-local oldIndexRef = nil
-local oldNamecallRef = nil
-
 local function installSilentHooks()
 	local indexHook = function(self, key)
 		if silentState.active and self == mouse and silentState.targetPos then
 			if key == "Hit" then
-				noteRedirect()
+				noteRedirect("mouse.Hit")
 				return CFrame.new(silentState.targetPos)
 			elseif key == "Target" then
-				noteRedirect()
+				noteRedirect("mouse.Target")
 				return silentState.targetPart
 			elseif key == "UnitRay" then
 				local cam = Workspace.CurrentCamera
 				if cam then
-					local unit = aimedUnit(cam.CFrame.Position)
+					local unit = aimedUnit(cam.CFrame.Position, "mouse.UnitRay")
 					if unit then
 						return Ray.new(cam.CFrame.Position, unit)
 					end
@@ -672,20 +724,19 @@ local function installSilentHooks()
 		end
 
 		if method == "ScreenPointToRay" or method == "ViewportPointToRay" then
-			if self == cam then
-				local unit = aimedUnit(cam.CFrame.Position)
-				if unit then
-					return Ray.new(cam.CFrame.Position, unit)
-				end
+			local unit = aimedUnit(cam.CFrame.Position, method)
+			if unit then
+				return Ray.new(cam.CFrame.Position, unit)
 			end
 		elseif method == "Raycast" then
 			local origin, direction, params = ...
 			if typeof(origin) == "Vector3" and typeof(direction) == "Vector3" then
 				local len = direction.Magnitude
-				if len > 0.1 and (origin - cam.CFrame.Position).Magnitude < 8 then
+				if len > 0.1 then
 					local look = cam.CFrame.LookVector
-					if (direction / len):Dot(look) > 0.5 then
-						local unit = aimedUnit(origin)
+					local fromCam = (origin - cam.CFrame.Position).Magnitude < 8
+					if fromCam or (direction / len):Dot(look) > 0.5 then
+						local unit = aimedUnit(origin, "Raycast")
 						if unit then
 							return oldNamecallRef(self, origin, unit * len, params)
 						end
@@ -697,7 +748,7 @@ local function installSilentHooks()
 			if typeof(ray) == "Ray" then
 				local look = cam.CFrame.LookVector
 				if (ray.Origin - cam.CFrame.Position).Magnitude < 8 and ray.Direction.Unit:Dot(look) > 0.5 then
-					local unit = aimedUnit(ray.Origin)
+					local unit = aimedUnit(ray.Origin, method)
 					if unit then
 						return oldNamecallRef(self, Ray.new(ray.Origin, unit * ray.Direction.Magnitude), select(2, ...))
 					end
@@ -707,8 +758,12 @@ local function installSilentHooks()
 			-- only bend shots while the trigger is down, so other remotes stay untouched
 			local shooting = UserInputService:IsMouseButtonPressed(Enum.UserInputType.MouseButton1)
 			if shooting then
-				local rewritten = rewriteShotArgs(...)
+				local rewritten = rewriteShotArgs("remote:" .. self.Name, ...)
 				if rewritten ~= nil then
+					if not loggedRemotes[self] then
+						loggedRemotes[self] = true
+						print(string.format("[Frostbyte] shot remote: %s", self:GetFullName()))
+					end
 					return oldNamecallRef(self, table.unpack(rewritten, 1, rewritten.n))
 				end
 			end
@@ -770,6 +825,80 @@ local function installSilentHooks()
 end
 
 pcall(installSilentHooks)
+
+----------------------------------------------------------------------
+-- Module-level hooks (Rivals resolves hitscan inside its own modules)
+----------------------------------------------------------------------
+local moduleHooks = { count = 0, scanned = 0 }
+
+local function installModuleHooks()
+	if type(hookfunction) ~= "function" or type(newcclosure) ~= "function" then
+		return
+	end
+
+	local names = {
+		Raycast = true,
+		Bulletcast = true,
+		PierceBulletcast = true,
+		Cast = true,
+		CastRay = true,
+		GetHitTarget = true,
+	}
+	local replicated = game:GetService("ReplicatedStorage")
+	local hooked = 0
+
+	local function tryHook(target, key, container)
+		if type(target[key]) ~= "function" or hooked >= 12 then
+			return
+		end
+		local original = nil
+		local ok = pcall(function()
+			local wrapper = function(...)
+				if silentState.active
+					and UserInputService:IsMouseButtonPressed(Enum.UserInputType.MouseButton1) then
+					local rewritten = rewriteShotArgs("module:" .. tostring(key), ...)
+					if rewritten ~= nil then
+						return original(table.unpack(rewritten, 1, rewritten.n))
+					end
+				end
+				return original(...)
+			end
+			original = hookfunction(target[key], newcclosure(wrapper))
+		end)
+		if ok and original ~= nil then
+			hooked = hooked + 1
+			print(string.format("[Frostbyte] module hook: %s.%s", tostring(container), key))
+		end
+	end
+
+	for _, instance in ipairs(replicated:GetDescendants()) do
+		if hooked >= 12 or moduleHooks.scanned >= 40 then
+			break
+		end
+		if instance:IsA("ModuleScript") then
+			moduleHooks.scanned = moduleHooks.scanned + 1
+			local ok, module = pcall(require, instance)
+			if ok and type(module) == "table" then
+				for key, value in pairs(module) do
+					if type(value) == "function" and names[key] then
+						tryHook(module, key, instance.Name)
+					elseif type(value) == "table" then
+						for nestedKey, nestedValue in pairs(value) do
+							if type(nestedValue) == "function" and names[nestedKey] then
+								tryHook(value, nestedKey, instance.Name .. "." .. tostring(key))
+							end
+						end
+					end
+				end
+			end
+		end
+	end
+
+	moduleHooks.count = hooked
+	print(string.format("[Frostbyte] module hooks installed: %d (modules scanned: %d)", hooked, moduleHooks.scanned))
+end
+
+pcall(installModuleHooks)
 
 do
 	local executor = "unknown"
@@ -1629,6 +1758,16 @@ local function buildMenu()
 	})
 	addRow("more", {
 		kind = "info",
+		label = "Last redirect",
+		text = function()
+			if silentState.lastEvent == "" then
+				return "none yet"
+			end
+			return silentState.lastEvent
+		end,
+	})
+	addRow("more", {
+		kind = "info",
 		label = "Bridge",
 		text = function()
 			return bridgeOnline and "linked" or "local menu"
@@ -1648,6 +1787,13 @@ local function buildMenu()
 		end,
 	})
 
+	addRow("more", {
+		kind = "info",
+		label = "Module hooks",
+		text = function()
+			return string.format("%d / %d scanned", moduleHooks.count, moduleHooks.scanned)
+		end,
+	})
 	addRow("more", {
 		kind = "info",
 		label = "Bots found",
