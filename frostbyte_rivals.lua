@@ -1,5 +1,5 @@
 -- Frostbyte :: Rivals suite
--- Version 1.5.0
+-- Version 1.6.0
 -- Live config bridge: http://127.0.0.1:7823/config
 -- In-game menu: RightShift (works standalone, no desktop app needed)
 -- Requires an executor with HttpGet (all mainstream ones have it).
@@ -7,7 +7,7 @@
 -- Silent aim uses executor metamethod hooks (hookmetamethod / getrawmetatable).
 
 local BRIDGE_URL = "http://127.0.0.1:7823"
-local VERSION = "1.5.0"
+local VERSION = "1.6.0"
 local CONFIG_TICK = 0.75
 
 local Players = game:GetService("Players")
@@ -854,6 +854,11 @@ local menu = {
 	refreshClock = 0,
 }
 
+local terminated = false
+local terminate = nil
+local renderConn = nil
+local inputConn = nil
+
 local function rowVisible(row)
 	return row ~= nil and row.tab == menu.tab and row.kind ~= "header"
 end
@@ -1162,6 +1167,10 @@ local function addRow(tabKey, spec)
 		label.Size = UDim2.new(1, 0, 1, 0)
 		label.TextXAlignment = Enum.TextXAlignment.Center
 		label.Font = Enum.Font.GothamBold
+		if spec.danger then
+			button.BackgroundColor3 = Color3.fromRGB(52, 16, 22)
+			label.TextColor3 = Color3.fromRGB(255, 168, 176)
+		end
 	end
 
 	button.MouseButton1Click:Connect(function()
@@ -1468,6 +1477,17 @@ local function buildMenu()
 
 	addRow("more", {
 		kind = "button",
+		danger = true,
+		label = "TERMINATE SCRIPT",
+		activate = function()
+			if terminate then
+				terminate()
+			end
+		end,
+	})
+
+	addRow("more", {
+		kind = "button",
 		label = "Reset all settings",
 		activate = function()
 			for key, value in pairs(DEFAULTS) do
@@ -1547,7 +1567,7 @@ local function keybindRow(dir)
 	refreshMenu()
 end
 
-UserInputService.InputBegan:Connect(function(input, processed)
+inputConn = UserInputService.InputBegan:Connect(function(input, processed)
 	if processed then
 		return
 	end
@@ -1595,6 +1615,68 @@ UserInputService.InputBegan:Connect(function(input, processed)
 end)
 
 buildMenu()
+
+----------------------------------------------------------------------
+-- Terminate
+----------------------------------------------------------------------
+terminate = function()
+	if terminated then
+		return
+	end
+	terminated = true
+
+	silentState.active = false
+	silentState.targetPos = nil
+	silentState.targetPart = nil
+	aimLock.part = nil
+
+	pcall(function()
+		RunService:UnbindFromRenderStep("FrostbyteCamera")
+	end)
+	if renderConn then
+		pcall(function() renderConn:Disconnect() end)
+	end
+	if inputConn then
+		pcall(function() inputConn:Disconnect() end)
+	end
+
+	pcall(function() setFullbright(false) end)
+
+	for _, objects in pairs(visuals) do
+		for _, object in pairs(objects) do
+			removeObject(object)
+		end
+	end
+	visuals = {}
+
+	for _, highlight in pairs(chams) do
+		pcall(function() highlight:Destroy() end)
+	end
+	chams = {}
+	pcall(function() chamFolder:Destroy() end)
+
+	for _, object in ipairs({ fovCircle, watermarkLine, bridgeLine, statusLine }) do
+		removeObject(object)
+	end
+	fovCircle = nil
+	watermarkLine = nil
+	bridgeLine = nil
+	statusLine = nil
+
+	if menu.gui then
+		pcall(function() menu.gui:Destroy() end)
+		menu.gui = nil
+		menu.built = false
+	end
+	menu.rows = {}
+
+	pcall(function()
+		UserInputService.MouseBehavior = Enum.MouseBehavior.Default
+		UserInputService.MouseIconEnabled = true
+	end)
+
+	print("[Frostbyte] terminated - menu, ESP and hooks are off")
+end
 
 ----------------------------------------------------------------------
 -- ESP
@@ -1695,7 +1777,7 @@ end)
 
 local frameAccumulator = 0
 
-RunService.RenderStepped:Connect(function(dt)
+renderConn = RunService.RenderStepped:Connect(function(dt)
 	local camera = Workspace.CurrentCamera
 	if camera == nil then
 		return
@@ -1774,6 +1856,9 @@ end)
 task.spawn(function()
 	task.wait(1)
 	while true do
+		if terminated then
+			break
+		end
 		local body = httpGet(BRIDGE_URL .. "/config")
 		if body then
 			parseConfig(body)
