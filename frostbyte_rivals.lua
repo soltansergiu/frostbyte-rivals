@@ -1,5 +1,5 @@
 -- Frostbyte :: Rivals suite
--- Version 1.15.0
+-- Version 1.16.0
 -- Live config bridge: http://127.0.0.1:7823/config
 -- In-game menu: RightShift (works standalone, no desktop app needed)
 -- Requires an executor with HttpGet (all mainstream ones have it).
@@ -7,10 +7,37 @@
 -- Silent aim uses executor metamethod hooks (hookmetamethod / getrawmetatable).
 
 local BRIDGE_URL = "http://127.0.0.1:7823"
-local VERSION = "1.15.0"
+local VERSION = "1.16.0"
 local CONFIG_TICK = 0.75
 
-print("[Frostbyte] boot v" .. VERSION)
+----------------------------------------------------------------------
+-- Terminal: in-game log ring buffer, shown on the Log tab
+----------------------------------------------------------------------
+local LOG_MAX = 140
+local logLines = {}
+
+local LOG_COLORS = {
+	info = "rgb(150,165,185)",
+	ok = "rgb(140,220,175)",
+	warn = "rgb(255,186,110)",
+	hit = "rgb(150,205,255)",
+	danger = "rgb(255,140,120)",
+}
+
+local function log(kind, message)
+	local stamp = os.date("%H:%M:%S")
+	logLines[#logLines + 1] = {
+		time = stamp,
+		kind = kind or "info",
+		text = tostring(message),
+	}
+	while #logLines > LOG_MAX do
+		table.remove(logLines, 1)
+	end
+	print(string.format("[Frostbyte %s] %s", stamp, message))
+end
+
+log("ok", "boot v" .. VERSION)
 
 local Players = game:GetService("Players")
 local RunService = game:GetService("RunService")
@@ -42,6 +69,9 @@ local DEFAULTS = {
 	tracer = 1,
 	stats = 1,
 	hitbox = 0,
+	triggerbot = 0,
+	cursor_aim = 0,
+	trig_radius = 18,
 	teamcheck = 1,
 	wallcheck = 1,
 	silent_wallcheck = 0,
@@ -642,6 +672,7 @@ local oldIndexRef = nil
 local oldNamecallRef = nil
 local loggedRemotes = {}
 local tracerUntil = 0
+local lastTargetName = ""
 
 local function pushEvent(tag)
 	if tag == nil then
@@ -658,6 +689,9 @@ end
 local function noteRedirect(tag)
 	silentState.hits = silentState.hits + 1
 	pushEvent(tag)
+	if silentState.hits <= 3 or silentState.hits % 10 == 0 then
+		log("hit", string.format("%s  redirect #%d", tag, silentState.hits))
+	end
 	if UserInputService:IsMouseButtonPressed(Enum.UserInputType.MouseButton1) then
 		tracerUntil = os.clock() + 0.12
 	end
@@ -956,6 +990,10 @@ end
 
 pcall(installSilentHooks)
 
+-- executor primitives that work without metamethod hooks
+local canMoveMouse = type(mousemoverel) == "function"
+local canClick = type(mouse1click) == "function"
+
 do
 	local executor = "unknown"
 	pcall(function()
@@ -963,16 +1001,10 @@ do
 			executor = identifyexecutor()
 		end
 	end)
-	print(string.format("[Frostbyte] v%s loaded - index hook %s - namecall %s - executor %s",
-		VERSION,
-		silentState.ready and "READY" or "BLOCKED",
-		silentState.namecallOk and "READY" or "BLOCKED",
-		executor))
-	if not silentState.ready then
-		warn("[Frostbyte] hookmetamethod unavailable; silent aim cannot bend shots here")
-	elseif not silentState.namecallOk then
-		warn("[Frostbyte] getnamecallmethod unavailable; remote rewriting is off")
-	end
+	log("info", string.format("executor %s  mouse-move %s  click %s",
+		executor,
+		canMoveMouse and "yes" or "no",
+		canClick and "yes" or "no"))
 end
 
 -- one short on-screen line only when a hook is missing, auto-clears
@@ -1006,8 +1038,19 @@ end
 
 if not silentState.ready then
 	hookToast("silent aim off - executor blocks hooks")
-elseif not silentState.namecallOk then
+	log("warn", "index hook BLOCKED - this executor will not let a script bend shots")
+else
+	log("ok", "index hook READY")
+end
+if not silentState.namecallOk then
 	hookToast("remote rewrite off - executor lacks getnamecallmethod")
+	log("warn", "namecall hook BLOCKED - remote arguments cannot be rewritten")
+else
+	log("ok", "namecall hook READY")
+end
+
+if not silentState.ready then
+	log("warn", "no hooks: use Hitbox expand + Trigger bot, both run through the executor")
 end
 
 local function updateSilent(camera, center)
@@ -1040,7 +1083,14 @@ local function updateSilent(camera, center)
 
 	local head = pickSilent(camera, center)
 	if head == nil then
+		lastTargetName = ""
 		return
+	end
+
+	local targetName = (head.Parent and head.Parent.Name) or "?"
+	if targetName ~= lastTargetName then
+		lastTargetName = targetName
+		log("info", string.format("target -> %s", targetName))
 	end
 
 	local target = head.Position
@@ -1202,6 +1252,59 @@ local function updateAim(camera, center, dt)
 end
 
 ----------------------------------------------------------------------
+-- Executor-level assist: real mouse movement and real clicks.
+-- These need no metamethod hooks, so they still work on locked-down executors.
+----------------------------------------------------------------------
+local lastClick = 0
+local aimAssistClock = 0
+
+local function runInputAssist(camera, center)
+	if not truthy(cfg.silent) then
+		return
+	end
+
+	local pos = silentState.targetPos
+	if pos == nil then
+		return
+	end
+
+	local point, onScreen = camera:WorldToViewportPoint(pos)
+	if point.Z <= 0 or not onScreen then
+		return
+	end
+
+	local dx = point.X - center.X
+	local dy = point.Y - center.Y
+	local distance = math.sqrt(dx * dx + dy * dy)
+
+	-- cursor aim: nudge the real cursor toward the target with a speed clamp
+	if truthy(cfg.cursor_aim) and canMoveMouse and distance > 2 then
+		local smooth = math.max(tonumber(cfg.aim_smooth) or 12, 0.5)
+		local ease = math.clamp(1 - math.exp(-smooth * 0.016), 0.05, 0.6)
+		local stepX = dx * ease
+		local stepY = dy * ease
+		pcall(function()
+			mousemoverel(math.floor(stepX), math.floor(stepY))
+		end)
+	end
+
+	-- trigger bot: click only when the crosshair is already on the target
+	if truthy(cfg.triggerbot) and canClick then
+		local radius = tonumber(cfg.trig_radius) or 18
+		local now = os.clock()
+		if distance <= radius
+			and now - lastClick > 0.08
+			and not UserInputService:IsMouseButtonPressed(Enum.UserInputType.MouseButton1) then
+			lastClick = now
+			pcall(function()
+				mouse1click()
+			end)
+			log("hit", string.format("triggerbot click (%.0f px)", distance))
+		end
+	end
+end
+
+----------------------------------------------------------------------
 -- In-game menu (clean dark panel)
 ----------------------------------------------------------------------
 local MENU_KEY = Enum.KeyCode.RightShift
@@ -1273,6 +1376,7 @@ local function activateRow(row)
 	if row.kind == "toggle" then
 		cfg[row.key] = truthy(cfg[row.key]) and 0 or 1
 		localOverride[row.key] = true
+		log("info", string.format("%s -> %s", row.label or row.key, truthy(cfg[row.key]) and "ON" or "OFF"))
 		if row.key == "fullbright" then
 			setFullbright(truthy(cfg.fullbright))
 		end
@@ -1341,7 +1445,26 @@ local function refreshMenu()
 		end
 	end
 	if menu.footer then
-		menu.footer.Text = "RShift close     Up/Down select     Enter toggle     Left/Right adjust"
+		if menu.tab == "logs" then
+			menu.footer.Text = "green ready   orange blocked   blue redirect   RShift close"
+		else
+			menu.footer.Text = "RShift close     Up/Down select     Enter toggle     Left/Right adjust"
+		end
+	end
+	if menu.logLabel then
+		local parts = {}
+		local first = math.max(1, #logLines - 22)
+		for index = first, #logLines do
+			local line = logLines[index]
+			local color = LOG_COLORS[line.kind] or LOG_COLORS.info
+			parts[#parts + 1] = string.format(
+				'<font color="%s">%s  %s</font>',
+				color,
+				line.time,
+				line.text
+			)
+		end
+		menu.logLabel.Text = table.concat(parts, "\n")
 	end
 end
 
@@ -1367,6 +1490,9 @@ local function selectTab(key)
 	menu.tab = key
 	for name, content in pairs(menu.contents) do
 		content.Visible = name == key
+	end
+	if menu.logFrame then
+		menu.logFrame.Visible = key == "logs"
 	end
 	local first = nil
 	for _, row in ipairs(menu.rows) do
@@ -1665,10 +1791,10 @@ local function buildMenu()
 	tabLayout.Padding = UDim.new(0, 6)
 	tabLayout.Parent = tabBar
 
-	local tabDefs = { { key = "visuals", label = "Visuals" }, { key = "aim", label = "Aim" }, { key = "more", label = "More" } }
+	local tabDefs = { { key = "visuals", label = "Visuals" }, { key = "aim", label = "Aim" }, { key = "more", label = "More" }, { key = "logs", label = "Log" } }
 	for _, def in ipairs(tabDefs) do
 		local tab = Instance.new("TextButton")
-		tab.Size = UDim2.new(1 / 3, -4, 1, 0)
+		tab.Size = UDim2.new(1 / 4, -5, 1, 0)
 		tab.BackgroundColor3 = THEME.titleBar
 		tab.BorderSizePixel = 0
 		tab.Text = def.label
@@ -1716,6 +1842,93 @@ local function buildMenu()
 	menu.gui = gui
 	menu.frame = frame
 
+	---------------------------- terminal panel
+	local logFrame = Instance.new("Frame")
+	logFrame.Position = UDim2.fromOffset(10, 90)
+	logFrame.Size = UDim2.new(1, -20, 1, -118)
+	logFrame.BackgroundTransparency = 1
+	logFrame.Visible = false
+	logFrame.ZIndex = 3
+	logFrame.Parent = frame
+	menu.logFrame = logFrame
+
+	local logLabel = Instance.new("TextLabel")
+	logLabel.Size = UDim2.new(1, 0, 1, -34)
+	logLabel.Position = UDim2.fromOffset(0, 0)
+	logLabel.BackgroundTransparency = 1
+	logLabel.Font = Enum.Font.Code
+	logLabel.TextSize = 11
+	logLabel.TextWrapped = true
+	logLabel.TextXAlignment = Enum.TextXAlignment.Left
+	logLabel.TextYAlignment = Enum.TextYAlignment.Bottom
+	logLabel.RichText = true
+	logLabel.TextColor3 = THEME.text
+	logLabel.Text = ""
+	logLabel.ZIndex = 4
+	logLabel.Parent = logFrame
+	menu.logLabel = logLabel
+
+	local copyLog = Instance.new("TextButton")
+	copyLog.AnchorPoint = Vector2.new(0, 1)
+	copyLog.Position = UDim2.new(0, 0, 1, 0)
+	copyLog.Size = UDim2.new(0.5, -4, 0, 26)
+	copyLog.BackgroundColor3 = THEME.row
+	copyLog.BorderSizePixel = 0
+	copyLog.Font = Enum.Font.GothamBold
+	copyLog.TextSize = 10.5
+	copyLog.TextColor3 = THEME.text
+	copyLog.Text = "COPY LOG"
+	copyLog.AutoButtonColor = false
+	copyLog.ZIndex = 5
+	copyLog.Parent = logFrame
+	pcall(function()
+		local c = Instance.new("UICorner")
+		c.CornerRadius = UDim.new(0, 6)
+		c.Parent = copyLog
+	end)
+
+	local clearLog = Instance.new("TextButton")
+	clearLog.AnchorPoint = Vector2.new(1, 1)
+	clearLog.Position = UDim2.new(1, 0, 1, 0)
+	clearLog.Size = UDim2.new(0.5, -4, 0, 26)
+	clearLog.BackgroundColor3 = THEME.row
+	clearLog.BorderSizePixel = 0
+	clearLog.Font = Enum.Font.GothamBold
+	clearLog.TextSize = 10.5
+	clearLog.TextColor3 = THEME.muted
+	clearLog.Text = "CLEAR"
+	clearLog.AutoButtonColor = false
+	clearLog.ZIndex = 5
+	clearLog.Parent = logFrame
+	pcall(function()
+		local c = Instance.new("UICorner")
+		c.CornerRadius = UDim.new(0, 6)
+		c.Parent = clearLog
+	end)
+
+	copyLog.MouseButton1Click:Connect(function()
+		local parts = {}
+		for _, line in ipairs(logLines) do
+			parts[#parts + 1] = line.time .. "  " .. line.text
+		end
+		local text = table.concat(parts, "\n")
+		pcall(function()
+			if type(setclipboard) == "function" then
+				setclipboard(text)
+				return
+			end
+			if type(toclipboard) == "function" then
+				toclipboard(text)
+			end
+		end)
+		log("ok", "log copied to clipboard")
+	end)
+
+	clearLog.MouseButton1Click:Connect(function()
+		logLines = {}
+		refreshMenu()
+	end)
+
 	---------------------------- rows
 
 	addRow("visuals", { kind = "toggle", label = "ESP master", key = "esp" })
@@ -1734,6 +1947,9 @@ local function buildMenu()
 	addRow("aim", { kind = "toggle", label = "Bullet catch", key = "bulletcatch" })
 	addRow("aim", { kind = "toggle", label = "Bullet tracer", key = "tracer" })
 	addRow("aim", { kind = "toggle", label = "Hitbox expand", key = "hitbox" })
+	addRow("aim", { kind = "toggle", label = "Cursor aim (moves mouse)", key = "cursor_aim" })
+	addRow("aim", { kind = "toggle", label = "Trigger bot", key = "triggerbot" })
+	addRow("aim", { kind = "stepper", label = "Trigger radius", key = "trig_radius", min = 4, max = 60, step = 2, suffix = " px" })
 	addRow("aim", {
 		kind = "action",
 		label = "Silent trigger",
@@ -2051,7 +2267,7 @@ terminate = function()
 		UserInputService.MouseIconEnabled = true
 	end)
 
-	print("[Frostbyte] terminated - menu, ESP and hooks are off")
+	log("danger", "terminated - menu, ESP and hooks are off")
 end
 
 ----------------------------------------------------------------------
@@ -2216,6 +2432,7 @@ RunService:BindToRenderStep("FrostbyteCamera", Enum.RenderPriority.Camera.Value 
 	local center = Vector2.new(viewport.X / 2, viewport.Y / 2)
 	updateSilent(camera, center)
 	updateAim(camera, center, dt)
+	pcall(runInputAssist, camera, center)
 	pcall(catchProjectiles, camera)
 end)
 
@@ -2332,11 +2549,17 @@ task.spawn(function()
 		if failures < 3 then
 			local body = httpGet(BRIDGE_URL .. "/config")
 			if body then
+				if not bridgeOnline then
+					log("ok", "desktop bridge linked")
+				end
 				parseConfig(body)
 				bridgeOnline = true
 				failures = 0
 				setFullbright(truthy(cfg.fullbright))
 			else
+				if bridgeOnline then
+					log("warn", "desktop bridge lost - local menu only")
+				end
 				bridgeOnline = false
 				failures = failures + 1
 			end
