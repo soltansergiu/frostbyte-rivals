@@ -1,5 +1,5 @@
 -- Frostbyte :: Rivals suite
--- Version 1.18.0
+-- Version 1.19.0
 -- Live config bridge: {{BRIDGE}}/config
 -- In-game menu: RightShift (works standalone, no desktop app needed)
 -- Requires an executor with HttpGet (all mainstream ones have it).
@@ -7,7 +7,7 @@
 -- Silent aim uses executor metamethod hooks (hookmetamethod / getrawmetatable).
 
 local BRIDGE_URL = "{{BRIDGE}}"
-local VERSION = "1.18.0"
+local VERSION = "1.19.0"
 local CONFIG_TICK = 0.75
 
 ----------------------------------------------------------------------
@@ -393,6 +393,8 @@ local caps = {
 	hooks = type(hookmetamethod) == "function",
 	metatable = type(getrawmetatable) == "function",
 	namecall = type(getnamecallmethod) == "function",
+	newcclosure = type(newcclosure) == "function",
+	checkcaller = type(checkcaller) == "function",
 	moveMouse = type(mousemoverel) == "function",
 	click = type(mouse1click) == "function",
 	fetch = type(game.HttpGet) == "function",
@@ -408,13 +410,13 @@ do
 	end
 	log("info", "executor: " .. executorName)
 	log("info", string.format(
-		"caps  draw:%s  hooks:%s  mt:%s  namecall:%s  mouse:%s  click:%s",
+		"caps  draw:%s  hooks:%s  mt:%s  namecall:%s  cclosure:%s  caller:%s",
 		caps.drawing and "y" or "n",
 		caps.hooks and "y" or "n",
 		caps.metatable and "y" or "n",
 		caps.namecall and "y" or "n",
-		caps.moveMouse and "y" or "n",
-		caps.click and "y" or "n"
+		caps.newcclosure and "y" or "n",
+		caps.checkcaller and "y" or "n"
 	))
 	if not caps.hooks then
 		log("warn", "no metamethod hooks -> camera fallback drives aim")
@@ -1003,8 +1005,33 @@ local function rewriteShotArgs(tag, loose, ...)
 	return args
 end
 
+-- Only rewrite calls that originate inside the game. Without this guard our
+-- own reads come back through the hook and feed on themselves.
+local hasCheckCaller = type(checkcaller) == "function"
+
+local function fromGame()
+	if not hasCheckCaller then
+		return true
+	end
+	local ok, result = pcall(checkcaller)
+	return ok and result == false
+end
+
+local function closure(fn)
+	if type(newcclosure) == "function" then
+		local ok, wrapped = pcall(newcclosure, fn)
+		if ok and type(wrapped) == "function" then
+			return wrapped
+		end
+	end
+	return fn
+end
+
 local function installSilentHooks()
 	local indexHook = function(self, key)
+		if not fromGame() then
+			return nil
+		end
 		if silentState.active and self == mouse and silentState.targetPos then
 			if key == "Hit" then
 				noteRedirect("mouse.Hit")
@@ -1031,6 +1058,9 @@ local function installSilentHooks()
 	end
 
 	local namecallHook = function(self, ...)
+		if not fromGame() then
+			return nil
+		end
 		if not silentState.active then
 			return nil
 		end
@@ -1091,54 +1121,72 @@ local function installSilentHooks()
 	end
 
 	if type(hookmetamethod) == "function" then
-		oldIndexRef = hookmetamethod(game, "__index", function(self, key)
+		oldIndexRef = hookmetamethod(game, "__index", closure(function(self, key)
 			local result = indexHook(self, key)
 			if result ~= nil then
 				return result
 			end
 			return oldIndexRef(self, key)
-		end)
-		oldNamecallRef = hookmetamethod(game, "__namecall", function(self, ...)
+		end))
+		oldNamecallRef = hookmetamethod(game, "__namecall", closure(function(self, ...)
 			local result = namecallHook(self, ...)
 			if result ~= nil then
 				return result
 			end
 			return oldNamecallRef(self, ...)
-		end)
+		end))
 		silentState.ready = true
 		silentState.namecallOk = type(getnamecallmethod) == "function"
+		log("ok", "hooks installed via hookmetamethod")
 		return true
 	end
 
-	local mt = getrawmetatable and getrawmetatable(game)
+	local mt = nil
+	if type(getrawmetatable) == "function" then
+		local ok, result = pcall(getrawmetatable, game)
+		if ok then
+			mt = result
+		end
+	end
+
 	if mt and type(setreadonly) == "function" and type(getnamecallmethod) == "function" then
 		local oldIndex = mt.__index
 		local oldNamecall = mt.__namecall
+		if oldIndex == nil and oldNamecall == nil then
+			log("warn", "game metatable has no __index/__namecall to wrap")
+			return false
+		end
 		oldIndexRef = function(_, ...)
 			return oldIndex(...)
 		end
 		oldNamecallRef = function(_, ...)
 			return oldNamecall(...)
 		end
-		setreadonly(mt, false)
-		mt.__index = function(self, key)
-			local result = indexHook(self, key)
-			if result ~= nil then
-				return result
-			end
-			return oldIndex(self, key)
+		local ok = pcall(function()
+			setreadonly(mt, false)
+			mt.__index = closure(function(self, key)
+				local result = indexHook(self, key)
+				if result ~= nil then
+					return result
+				end
+				return oldIndex(self, key)
+			end)
+			mt.__namecall = closure(function(self, ...)
+				local result = namecallHook(self, ...)
+				if result ~= nil then
+					return result
+				end
+				return oldNamecall(self, ...)
+			end)
+			setreadonly(mt, true)
+		end)
+		if ok then
+			silentState.ready = true
+			silentState.namecallOk = true
+			log("ok", "hooks installed via getrawmetatable")
+			return true
 		end
-		mt.__namecall = function(self, ...)
-			local result = namecallHook(self, ...)
-			if result ~= nil then
-				return result
-			end
-			return oldNamecall(self, ...)
-		end
-		setreadonly(mt, true)
-		silentState.ready = true
-		silentState.namecallOk = true
-		return true
+		log("warn", "getrawmetatable present but the metatable is locked")
 	end
 
 	return false
