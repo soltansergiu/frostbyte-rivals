@@ -1,5 +1,5 @@
 -- Frostbyte :: Rivals suite
--- Version 1.17.0
+-- Version 1.18.0
 -- Live config bridge: {{BRIDGE}}/config
 -- In-game menu: RightShift (works standalone, no desktop app needed)
 -- Requires an executor with HttpGet (all mainstream ones have it).
@@ -7,7 +7,7 @@
 -- Silent aim uses executor metamethod hooks (hookmetamethod / getrawmetatable).
 
 local BRIDGE_URL = "{{BRIDGE}}"
-local VERSION = "1.17.0"
+local VERSION = "1.18.0"
 local CONFIG_TICK = 0.75
 
 ----------------------------------------------------------------------
@@ -100,21 +100,21 @@ local localOverride = {}
 local bridgeOnline = false
 
 local function httpGet(url)
-	local ok, body = pcall(function()
-		if syn and syn.request then
-			local res = syn.request({ Url = url, Method = "GET" })
-			return res and res.Body
-		elseif http and http.request then
-			local res = http.request({ Url = url, Method = "GET" })
-			return res and res.Body
-		elseif request then
-			local res = request({ Url = url, Method = "GET" })
-			return res and res.Body
+	-- Try the most universal fetch first (works on minimal executors), then
+	-- fall back to executor-specific request APIs.
+	local attempts = {
+		function() return game:HttpGet(url) end,
+		function() return game:HttpGetAsync(url) end,
+		function() if httpget then return httpget(url) end end,
+		function() if syn and syn.request then return syn.request({ Url = url, Method = "GET" }).Body end end,
+		function() if http and http.request then return http.request({ Url = url, Method = "GET" }).Body end end,
+		function() if request then return request({ Url = url, Method = "GET" }).Body end end,
+	}
+	for _, attempt in ipairs(attempts) do
+		local ok, body = pcall(attempt)
+		if ok and type(body) == "string" and #body > 0 then
+			return body
 		end
-		return game:HttpGet(url)
-	end)
-	if ok and type(body) == "string" and #body > 0 then
-		return body
 	end
 	return nil
 end
@@ -385,29 +385,184 @@ local function clearVisuals(player)
 	end
 end
 
-if not hasDrawing then
-	local playerGui = LocalPlayer:WaitForChild("PlayerGui", 5)
-	if playerGui then
-		local notice = Instance.new("ScreenGui")
-		notice.Name = "FrostbyteNotice"
-		notice.ResetOnSpawn = false
-		notice.IgnoreGuiInset = true
-		local label = Instance.new("TextLabel")
-		label.Size = UDim2.fromOffset(430, 24)
-		label.Position = UDim2.fromOffset(16, 16)
-		label.BackgroundTransparency = 1
-		label.Font = Enum.Font.GothamBold
-		label.TextSize = 13
-		label.TextColor3 = Color3.fromRGB(125, 211, 252)
-		label.TextXAlignment = Enum.TextXAlignment.Left
-		label.Text = "no Drawing support in this executor - aim works, ESP needs Drawing"
-		label.Parent = notice
-		notice.Parent = playerGui
-		task.delay(8, function()
-			if notice.Parent then
-				notice:Destroy()
-			end
+----------------------------------------------------------------------
+-- Executor capability report
+----------------------------------------------------------------------
+local caps = {
+	drawing = hasDrawing,
+	hooks = type(hookmetamethod) == "function",
+	metatable = type(getrawmetatable) == "function",
+	namecall = type(getnamecallmethod) == "function",
+	moveMouse = type(mousemoverel) == "function",
+	click = type(mouse1click) == "function",
+	fetch = type(game.HttpGet) == "function",
+}
+
+do
+	local executorName = "unknown"
+	if type(getexecutorname) == "function" then
+		local ok, name = pcall(getexecutorname)
+		if ok and type(name) == "string" then
+			executorName = name
+		end
+	end
+	log("info", "executor: " .. executorName)
+	log("info", string.format(
+		"caps  draw:%s  hooks:%s  mt:%s  namecall:%s  mouse:%s  click:%s",
+		caps.drawing and "y" or "n",
+		caps.hooks and "y" or "n",
+		caps.metatable and "y" or "n",
+		caps.namecall and "y" or "n",
+		caps.moveMouse and "y" or "n",
+		caps.click and "y" or "n"
+	))
+	if not caps.hooks then
+		log("warn", "no metamethod hooks -> camera fallback drives aim")
+		log("info", "this executor: turn on Trigger bot for clean shots")
+	end
+	if not caps.drawing then
+		log("warn", "no Drawing -> ESP running in gui mode (Highlight + tags)")
+	end
+end
+
+----------------------------------------------------------------------
+-- GUI ESP: Highlight + BillboardGui. No Drawing, no hooks, no executor
+-- APIs. This is the path used when Drawing is unavailable.
+----------------------------------------------------------------------
+local guiEsp = { entries = {} }
+
+local GUIFILL = Color3.fromRGB(96, 190, 255)
+local GUIOUTLINE = Color3.fromRGB(200, 238, 255)
+local GUINAME = Color3.fromRGB(238, 246, 255)
+local GUIINFO = Color3.fromRGB(150, 214, 255)
+
+local function guiEspClear(player)
+	local entry = guiEsp.entries[player]
+	if entry == nil then
+		return
+	end
+	if entry.highlight then
+		pcall(function()
+			entry.highlight:Destroy()
 		end)
+	end
+	if entry.billboard then
+		pcall(function()
+			entry.billboard:Destroy()
+		end)
+	end
+	guiEsp.entries[player] = nil
+end
+
+local function guiEspUpdate(player, character, head, humanoid, distance)
+	local entry = guiEsp.entries[player]
+	if entry == nil then
+		entry = {}
+		guiEsp.entries[player] = entry
+	end
+
+	if entry.highlight == nil or entry.highlight.Parent ~= character then
+		if entry.highlight then
+			pcall(function()
+				entry.highlight:Destroy()
+			end)
+		end
+		local ok, highlight = pcall(function()
+			local h = Instance.new("Highlight")
+			h.Name = "fbchams"
+			h.FillColor = GUIFILL
+			h.FillTransparency = 0.55
+			h.OutlineColor = GUIOUTLINE
+			h.OutlineTransparency = 0
+			h.DepthMode = Enum.HighlightDepthMode.AlwaysOnTop
+			h.Adornee = character
+			h.Parent = character
+			return h
+		end)
+		entry.highlight = ok and highlight or nil
+	end
+
+	if entry.billboard == nil or entry.billboard.Parent ~= head then
+		if entry.billboard then
+			pcall(function()
+				entry.billboard:Destroy()
+			end)
+		end
+		local ok, billboard = pcall(function()
+			local bb = Instance.new("BillboardGui")
+			bb.Name = "fbtag"
+			bb.Size = UDim2.fromOffset(190, 42)
+			bb.StudsOffset = Vector3.new(0, 2.6, 0)
+			bb.AlwaysOnTop = true
+			bb.LightInfluence = 0
+			bb.Adornee = head
+			bb.MaxDistance = 900
+
+			local nameLabel = Instance.new("TextLabel")
+			nameLabel.Name = "title"
+			nameLabel.Size = UDim2.new(1, 0, 0.58, 0)
+			nameLabel.BackgroundTransparency = 1
+			nameLabel.Font = Enum.Font.GothamBold
+			nameLabel.TextSize = 13
+			nameLabel.TextColor3 = GUINAME
+			nameLabel.TextStrokeTransparency = 0.35
+			nameLabel.Text = player.Name
+			nameLabel.Parent = bb
+
+			local infoLabel = Instance.new("TextLabel")
+			infoLabel.Name = "info"
+			infoLabel.Size = UDim2.new(1, 0, 0.42, 0)
+			infoLabel.Position = UDim2.fromScale(0, 0.58)
+			infoLabel.BackgroundTransparency = 1
+			infoLabel.Font = Enum.Font.Gotham
+			infoLabel.TextSize = 11
+			infoLabel.TextColor3 = GUIINFO
+			infoLabel.TextStrokeTransparency = 0.45
+			infoLabel.Parent = bb
+
+			bb.Parent = head
+			return bb
+		end)
+		entry.billboard = ok and billboard or nil
+		entry.infoLabel = entry.billboard and entry.billboard:FindFirstChild("info") or nil
+	end
+
+	if entry.infoLabel then
+		local health = humanoid and math.floor(humanoid.Health) or 0
+		entry.infoLabel.Text = string.format("%d m   %d hp", math.floor(distance), health)
+	end
+
+	if entry.billboard then
+		entry.billboard.Enabled = truthy(cfg.names) or truthy(cfg.distance) or truthy(cfg.health)
+	end
+end
+
+local function updateGuiEsp(camera)
+	local espOn = truthy(cfg.esp)
+	local maxDist = tonumber(cfg.max_dist) or 500
+	local seen = {}
+
+	for _, player in ipairs(Players:GetPlayers()) do
+		if player ~= LocalPlayer then
+			local character = player.Character
+			local head = character and character:FindFirstChild("Head")
+			local root = character and character:FindFirstChild("HumanoidRootPart")
+			local humanoid = character and character:FindFirstChildOfClass("Humanoid")
+
+			if espOn and head and root and humanoid and humanoid.Health > 0 then
+				local distance = (camera.CFrame.Position - root.Position).Magnitude
+				if distance <= maxDist then
+					seen[player] = true
+					pcall(guiEspUpdate, player, character, head, humanoid, distance)
+				end
+			end
+		end
+	end
+
+	for player in pairs(guiEsp.entries) do
+		if not seen[player] then
+			guiEspClear(player)
+		end
 	end
 end
 
@@ -2261,6 +2416,11 @@ terminate = function()
 	end
 	hitboxes = {}
 
+	for player in pairs(guiEsp.entries) do
+		guiEspClear(player)
+	end
+	guiEsp.entries = {}
+
 	for _, highlight in pairs(chams) do
 		pcall(function() highlight:Destroy() end)
 	end
@@ -2469,8 +2629,12 @@ renderConn = RunService.RenderStepped:Connect(function(dt)
 
 	espFrame = not espFrame
 	if espFrame then
-		for _, player in ipairs(Players:GetPlayers()) do
-			updatePlayerVisuals(player, camera)
+		if hasDrawing then
+			for _, player in ipairs(Players:GetPlayers()) do
+				updatePlayerVisuals(player, camera)
+			end
+		else
+			pcall(updateGuiEsp, camera)
 		end
 	end
 
