@@ -1,13 +1,13 @@
 -- Frostbyte :: Rivals suite
--- Version 1.16.0
--- Live config bridge: http://127.0.0.1:7823/config
+-- Version 1.17.0
+-- Live config bridge: {{BRIDGE}}/config
 -- In-game menu: RightShift (works standalone, no desktop app needed)
 -- Requires an executor with HttpGet (all mainstream ones have it).
 -- Drawing is used for the ESP overlay; aim assist and silent aim work without it.
 -- Silent aim uses executor metamethod hooks (hookmetamethod / getrawmetatable).
 
-local BRIDGE_URL = "http://127.0.0.1:7823"
-local VERSION = "1.16.0"
+local BRIDGE_URL = "{{BRIDGE}}"
+local VERSION = "1.17.0"
 local CONFIG_TICK = 0.75
 
 ----------------------------------------------------------------------
@@ -64,6 +64,7 @@ local DEFAULTS = {
 	silent = 1,
 	fire_snap = 0,
 	lock_aim = 0,
+	auto_fallback = 1,
 	bots = 1,
 	bulletcatch = 1,
 	tracer = 1,
@@ -1050,7 +1051,12 @@ else
 end
 
 if not silentState.ready then
-	log("warn", "no hooks: use Hitbox expand + Trigger bot, both run through the executor")
+	if truthy(cfg.auto_fallback) then
+		log("warn", "no hooks - camera fallback ARMED, aim will follow the target")
+	else
+		log("warn", "no hooks and fallback off - silent aim will do nothing")
+	end
+	log("warn", "swap to Wave / Solara / Delta for true silent aim")
 end
 
 local function updateSilent(camera, center)
@@ -1173,6 +1179,20 @@ local function updateAim(camera, center, dt)
 		return
 	end
 
+	-- Fallback path. Silent aim lives inside metamethod hooks; if the executor
+	-- blocks them there is no hookless way to bend a shot. The camera is the
+	-- only remaining lever, so use it instead of doing nothing.
+	if truthy(cfg.silent) and not silentState.ready and truthy(cfg.auto_fallback) then
+		local target = silentState.targetPos
+		if target ~= nil then
+			local origin = camera.CFrame.Position
+			if (target - origin).Magnitude > 0.5 then
+				camera.CFrame = CFrame.lookAt(origin, target)
+				return
+			end
+		end
+	end
+
 	local localHumanoid = LocalPlayer.Character and LocalPlayer.Character:FindFirstChildOfClass("Humanoid")
 	if not truthy(cfg.aim) or (localHumanoid and localHumanoid.Health <= 0) then
 		aimToggle = false
@@ -1180,7 +1200,8 @@ local function updateAim(camera, center, dt)
 		return
 	end
 
-	if silentState.active then
+	-- only defer to silent aim when it can actually deliver
+	if silentState.active and silentState.ready then
 		return
 	end
 
@@ -1943,6 +1964,7 @@ local function buildMenu()
 	addRow("aim", { kind = "toggle", label = "Silent aim", key = "silent" })
 	addRow("aim", { kind = "toggle", label = "Fire snap", key = "fire_snap" })
 	addRow("aim", { kind = "toggle", label = "Lock aim", key = "lock_aim" })
+	addRow("aim", { kind = "toggle", label = "Camera fallback", key = "auto_fallback" })
 	addRow("aim", { kind = "toggle", label = "Target bots", key = "bots" })
 	addRow("aim", { kind = "toggle", label = "Bullet catch", key = "bulletcatch" })
 	addRow("aim", { kind = "toggle", label = "Bullet tracer", key = "tracer" })
