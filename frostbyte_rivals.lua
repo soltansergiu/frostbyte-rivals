@@ -1,5 +1,5 @@
 -- Frostbyte :: Rivals suite
--- Version 1.13.0
+-- Version 1.14.0
 -- Live config bridge: http://127.0.0.1:7823/config
 -- In-game menu: RightShift (works standalone, no desktop app needed)
 -- Requires an executor with HttpGet (all mainstream ones have it).
@@ -7,7 +7,7 @@
 -- Silent aim uses executor metamethod hooks (hookmetamethod / getrawmetatable).
 
 local BRIDGE_URL = "http://127.0.0.1:7823"
-local VERSION = "1.13.0"
+local VERSION = "1.14.0"
 local CONFIG_TICK = 0.75
 
 print("[Frostbyte] boot v" .. VERSION)
@@ -35,10 +35,11 @@ local DEFAULTS = {
 	watermark = 0,
 	aim = 0,
 	silent = 1,
-	fire_snap = 1,
-	lock_aim = 1,
+	fire_snap = 0,
+	lock_aim = 0,
 	bots = 1,
 	bulletcatch = 1,
+	tracer = 1,
 	teamcheck = 1,
 	wallcheck = 1,
 	silent_wallcheck = 0,
@@ -183,6 +184,7 @@ end
 
 local visuals = {}
 local fovCircle = nil
+local tracerLine = nil
 local watermarkLine = nil
 local bridgeLine = nil
 local statusLine = nil
@@ -210,6 +212,12 @@ local function initOverlay()
 		fovCircle.Color = Color3.fromRGB(220, 238, 255)
 		fovCircle.Transparency = 0.3
 		fovCircle.Visible = false
+
+		tracerLine = Drawing.new("Line")
+		tracerLine.Thickness = 1.5
+		tracerLine.Color = Color3.fromRGB(255, 236, 170)
+		tracerLine.Transparency = 0.15
+		tracerLine.Visible = false
 
 		watermarkLine = nil
 
@@ -575,6 +583,7 @@ local silentState = {
 local oldIndexRef = nil
 local oldNamecallRef = nil
 local loggedRemotes = {}
+local tracerUntil = 0
 
 local function pushEvent(tag)
 	if tag == nil then
@@ -591,6 +600,9 @@ end
 local function noteRedirect(tag)
 	silentState.hits = silentState.hits + 1
 	pushEvent(tag)
+	if UserInputService:IsMouseButtonPressed(Enum.UserInputType.MouseButton1) then
+		tracerUntil = os.clock() + 0.12
+	end
 end
 
 local function aimedUnit(origin, tag)
@@ -606,19 +618,37 @@ local function aimedUnit(origin, tag)
 	return delta.Unit
 end
 
+local SHOT_REMOTES = {
+	UseItem = true,
+	SnowballThrow = true,
+	Shoot = true,
+	Fire = true,
+	FireWeapon = true,
+	Gun = true,
+	Bullet = true,
+	Attack = true,
+	Swing = true,
+	Cast = true,
+	Hit = true,
+	Melee = true,
+}
+
 -- rewrite shot arguments fired at the server (origin/direction/ray/mouse target)
 local function rewriteValue(value, ctx, depth)
 	local kind = typeof(value)
 	if kind == "Vector3" then
 		local magnitude = value.Magnitude
-		if ctx.mouseHit ~= nil and (value - ctx.mouseHit).Magnitude < 15 then
+		local hitRadius = ctx.loose and 30 or 15
+		local dotFloor = ctx.loose and 0.3 or 0.55
+		local shortFloor = ctx.loose and 0.5 or 0.8
+		if ctx.mouseHit ~= nil and (value - ctx.mouseHit).Magnitude < hitRadius then
 			return silentState.targetPos, true
 		elseif magnitude > 0.5 and magnitude < 2 then
-			if (value / magnitude):Dot(ctx.look) > 0.8 then
+			if (value / magnitude):Dot(ctx.look) > shortFloor then
 				return ctx.unit, true
 			end
 		elseif magnitude >= 2 and magnitude <= 600 then
-			if (value / magnitude):Dot(ctx.look) > 0.55 then
+			if (value / magnitude):Dot(ctx.look) > dotFloor then
 				return ctx.unit * magnitude, true
 			end
 		end
@@ -651,7 +681,7 @@ local function rewriteValue(value, ctx, depth)
 	return value, false
 end
 
-local function rewriteShotArgs(tag, ...)
+local function rewriteShotArgs(tag, loose, ...)
 	local args = table.pack(...)
 	local cam = Workspace.CurrentCamera
 	if cam == nil or silentState.targetPos == nil then
@@ -681,6 +711,7 @@ local function rewriteShotArgs(tag, ...)
 		look = cam.CFrame.LookVector,
 		mouseHit = mouseHit,
 		mouseTarget = mouseTarget,
+		loose = loose == true,
 	}
 	local changedAny = false
 	for index = 1, args.n do
@@ -769,7 +800,8 @@ local function installSilentHooks()
 			-- only bend shots while the trigger is down, so other remotes stay untouched
 			local shooting = UserInputService:IsMouseButtonPressed(Enum.UserInputType.MouseButton1)
 			if shooting then
-				local rewritten = rewriteShotArgs("remote:" .. self.Name, ...)
+				local loose = SHOT_REMOTES[self.Name] == true
+				local rewritten = rewriteShotArgs("remote:" .. self.Name, loose, ...)
 				if rewritten ~= nil then
 					if not loggedRemotes[self] then
 						loggedRemotes[self] = true
@@ -1607,6 +1639,7 @@ local function buildMenu()
 	addRow("aim", { kind = "toggle", label = "Lock aim", key = "lock_aim" })
 	addRow("aim", { kind = "toggle", label = "Target bots", key = "bots" })
 	addRow("aim", { kind = "toggle", label = "Bullet catch", key = "bulletcatch" })
+	addRow("aim", { kind = "toggle", label = "Bullet tracer", key = "tracer" })
 	addRow("aim", {
 		kind = "action",
 		label = "Silent trigger",
@@ -1896,10 +1929,11 @@ terminate = function()
 	chams = {}
 	pcall(function() chamFolder:Destroy() end)
 
-	for _, object in ipairs({ fovCircle, watermarkLine, bridgeLine, statusLine }) do
+	for _, object in ipairs({ fovCircle, tracerLine, watermarkLine, bridgeLine, statusLine }) do
 		removeObject(object)
 	end
 	fovCircle = nil
+	tracerLine = nil
 	watermarkLine = nil
 	bridgeLine = nil
 	statusLine = nil
@@ -2020,10 +2054,11 @@ local function catchProjectiles(camera)
 	end
 
 	local origin = camera.CFrame.Position
-	local unit = aimedUnit(origin, "projectile")
-	if unit == nil then
+	local delta = silentState.targetPos - origin
+	if delta.Magnitude < 0.05 then
 		return
 	end
+	local unit = delta.Unit
 
 	local localCharacter = LocalPlayer.Character
 	local scanned = 0
@@ -2052,6 +2087,7 @@ local function catchProjectiles(camera)
 		caughtParts[part] = true
 		part.AssemblyLinearVelocity = unit * speed
 		part.AssemblyAngularVelocity = Vector3.new()
+		noteRedirect("projectile")
 	end
 
 	for _, child in ipairs(Workspace:GetChildren()) do
@@ -2095,6 +2131,23 @@ renderConn = RunService.RenderStepped:Connect(function(dt)
 	if espFrame then
 		for _, player in ipairs(Players:GetPlayers()) do
 			updatePlayerVisuals(player, camera)
+		end
+	end
+
+	if tracerLine then
+		local show = truthy(cfg.tracer) and os.clock() < tracerUntil and silentState.targetPos ~= nil
+		if show then
+			local point, on = camera:WorldToViewportPoint(silentState.targetPos)
+			if point.Z > 0 and on then
+				local viewport = camera.ViewportSize
+				tracerLine.From = Vector2.new(viewport.X * 0.7, viewport.Y * 0.9)
+				tracerLine.To = Vector2.new(point.X, point.Y)
+				tracerLine.Visible = true
+			else
+				tracerLine.Visible = false
+			end
+		else
+			tracerLine.Visible = false
 		end
 	end
 
