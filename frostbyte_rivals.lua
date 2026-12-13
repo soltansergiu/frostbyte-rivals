@@ -1,5 +1,5 @@
 -- Frostbyte :: Rivals suite
--- Version 1.14.0
+-- Version 1.15.0
 -- Live config bridge: http://127.0.0.1:7823/config
 -- In-game menu: RightShift (works standalone, no desktop app needed)
 -- Requires an executor with HttpGet (all mainstream ones have it).
@@ -7,7 +7,7 @@
 -- Silent aim uses executor metamethod hooks (hookmetamethod / getrawmetatable).
 
 local BRIDGE_URL = "http://127.0.0.1:7823"
-local VERSION = "1.14.0"
+local VERSION = "1.15.0"
 local CONFIG_TICK = 0.75
 
 print("[Frostbyte] boot v" .. VERSION)
@@ -40,6 +40,8 @@ local DEFAULTS = {
 	bots = 1,
 	bulletcatch = 1,
 	tracer = 1,
+	stats = 1,
+	hitbox = 0,
 	teamcheck = 1,
 	wallcheck = 1,
 	silent_wallcheck = 0,
@@ -185,6 +187,7 @@ end
 local visuals = {}
 local fovCircle = nil
 local tracerLine = nil
+local targetDot = nil
 local watermarkLine = nil
 local bridgeLine = nil
 local statusLine = nil
@@ -219,6 +222,15 @@ local function initOverlay()
 		tracerLine.Transparency = 0.15
 		tracerLine.Visible = false
 
+		targetDot = Drawing.new("Circle")
+		targetDot.Thickness = 1.5
+		targetDot.NumSides = 24
+		targetDot.Radius = 6
+		targetDot.Filled = false
+		targetDot.Color = Color3.fromRGB(120, 255, 170)
+		targetDot.Transparency = 0.1
+		targetDot.Visible = false
+
 		watermarkLine = nil
 
 		bridgeLine = Drawing.new("Text")
@@ -242,6 +254,52 @@ local function initOverlay()
 end
 
 initOverlay()
+
+-- client-side hitbox expander: one invisible welded box around the aimed head,
+-- so a shot that passes near the target still registers on it
+local hitboxes = {}
+
+local function clearHitbox(model)
+	local part = hitboxes[model]
+	if part ~= nil then
+		pcall(function()
+			part:Destroy()
+		end)
+		hitboxes[model] = nil
+	end
+end
+
+local function applyHitbox(head)
+	if not truthy(cfg.hitbox) or head == nil then
+		return
+	end
+	local model = head.Parent
+	if model == nil or not model:IsA("Model") then
+		return
+	end
+	local existing = hitboxes[model]
+	if existing ~= nil and existing.Parent ~= nil then
+		return
+	end
+	pcall(function()
+		local box = Instance.new("Part")
+		box.Name = "hb"
+		box.Size = Vector3.new(4.2, 5.6, 4.2)
+		box.Transparency = 1
+		box.CanCollide = false
+		box.CanQuery = true
+		box.CanTouch = false
+		box.Anchored = false
+		box.Massless = true
+		box.CFrame = head.CFrame
+		box.Parent = model
+		local weld = Instance.new("WeldConstraint")
+		weld.Part0 = box
+		weld.Part1 = head
+		weld.Parent = box
+		hitboxes[model] = box
+	end)
+end
 
 local function createVisuals()
 	local v = {}
@@ -656,9 +714,36 @@ local function rewriteValue(value, ctx, depth)
 		return Ray.new(value.Origin, ctx.unit * value.Direction.Magnitude), true
 	elseif kind == "CFrame" then
 		return CFrame.lookAt(value.Position, silentState.targetPos), true
-	elseif kind == "Instance" and value:IsA("BasePart") then
-		if ctx.mouseTarget ~= nil and value == ctx.mouseTarget and silentState.targetPart ~= nil then
-			return silentState.targetPart, true
+	elseif kind == "Instance" then
+		local targetPart = silentState.targetPart
+		if targetPart ~= nil then
+			if value == ctx.mouseTarget then
+				return targetPart, true
+			end
+			if ctx.loose then
+				-- anything that is not the aimed character gets pointed at it
+				local targetModel = targetPart.Parent
+				if value:IsA("Humanoid") then
+					local aimedHumanoid = targetModel and targetModel:FindFirstChildOfClass("Humanoid")
+					if aimedHumanoid ~= nil and value ~= aimedHumanoid then
+						return aimedHumanoid, true
+					end
+				elseif value:IsA("Model") then
+					if targetModel ~= nil and value ~= targetModel then
+						return targetModel, true
+					end
+				elseif value:IsA("Player") then
+					local aimedPlayer = targetModel and Players:GetPlayerFromCharacter(targetModel)
+					if aimedPlayer ~= nil and value ~= aimedPlayer then
+						return aimedPlayer, true
+					end
+				elseif value:IsA("BasePart") then
+					local owner = value.Parent
+					if owner ~= nil and owner ~= targetModel and value ~= targetPart then
+						return targetPart, true
+					end
+				end
+			end
 		end
 	elseif kind == "table" and depth < 3 then
 		local copy = nil
@@ -930,6 +1015,12 @@ local function updateSilent(camera, center)
 	silentState.targetPos = nil
 	silentState.targetPart = nil
 
+	if not truthy(cfg.hitbox) and next(hitboxes) ~= nil then
+		for model in pairs(hitboxes) do
+			clearHitbox(model)
+		end
+	end
+
 	if not truthy(cfg.silent) then
 		return
 	end
@@ -962,6 +1053,8 @@ local function updateSilent(camera, center)
 	silentState.targetPos = target
 	silentState.targetPart = head
 	silentState.active = true
+
+	applyHitbox(head)
 end
 
 ----------------------------------------------------------------------
@@ -1640,6 +1733,7 @@ local function buildMenu()
 	addRow("aim", { kind = "toggle", label = "Target bots", key = "bots" })
 	addRow("aim", { kind = "toggle", label = "Bullet catch", key = "bulletcatch" })
 	addRow("aim", { kind = "toggle", label = "Bullet tracer", key = "tracer" })
+	addRow("aim", { kind = "toggle", label = "Hitbox expand", key = "hitbox" })
 	addRow("aim", {
 		kind = "action",
 		label = "Silent trigger",
@@ -1681,6 +1775,7 @@ local function buildMenu()
 	addRow("aim", { kind = "stepper", label = "Velocity lead", key = "aim_prediction", min = 0, max = 0.25, step = 0.01, decimals = 2, suffix = " s" })
 
 	addRow("more", { kind = "stepper", label = "ESP range", key = "max_dist", min = 50, max = 1000, step = 25, suffix = " m" })
+	addRow("more", { kind = "toggle", label = "Stats panel", key = "stats" })
 
 	addRow("more", {
 		kind = "info",
@@ -1923,17 +2018,23 @@ terminate = function()
 	end
 	visuals = {}
 
+	for model in pairs(hitboxes) do
+		clearHitbox(model)
+	end
+	hitboxes = {}
+
 	for _, highlight in pairs(chams) do
 		pcall(function() highlight:Destroy() end)
 	end
 	chams = {}
 	pcall(function() chamFolder:Destroy() end)
 
-	for _, object in ipairs({ fovCircle, tracerLine, watermarkLine, bridgeLine, statusLine }) do
+	for _, object in ipairs({ fovCircle, tracerLine, targetDot, watermarkLine, bridgeLine, statusLine }) do
 		removeObject(object)
 	end
 	fovCircle = nil
 	tracerLine = nil
+	targetDot = nil
 	watermarkLine = nil
 	bridgeLine = nil
 	statusLine = nil
@@ -2178,12 +2279,36 @@ renderConn = RunService.RenderStepped:Connect(function(dt)
 		bridgeLine.Visible = truthy(cfg.watermark)
 	end
 	if statusLine then
-		local silentStateText = truthy(cfg.silent) and "on" or "off"
-		local hookText = silentState.ready and "ready" or "blocked"
-		local targetText = silentState.active and "locked" or "-"
-		statusLine.Text = string.format("silent %s  hooks %s  target %s  redirects %d", silentStateText, hookText, targetText, silentState.hits)
-		statusLine.Position = Vector2.new(16, 45)
-		statusLine.Visible = truthy(cfg.watermark)
+		local hookText = (silentState.ready and "index:READY" or "index:BLOCKED")
+			.. "  " .. (silentState.namecallOk and "namecall:READY" or "namecall:BLOCKED")
+		local targetText = silentState.active and "LOCKED" or "none"
+		statusLine.Text = string.format(
+			"hooks  %s\nsilent %s   target %s   redirects %d\nlast %s   rigs %d",
+			hookText,
+			truthy(cfg.silent) and "on" or "off",
+			targetText,
+			silentState.hits,
+			silentState.lastEvent ~= "" and silentState.lastEvent or "-",
+			#npcCache
+		)
+		statusLine.Position = Vector2.new(16, 44)
+		statusLine.Color = silentState.ready and Color3.fromRGB(150, 200, 175) or Color3.fromRGB(255, 140, 120)
+		statusLine.Visible = truthy(cfg.stats)
+	end
+
+	if targetDot then
+		local showDot = truthy(cfg.silent) and silentState.targetPos ~= nil
+		if showDot then
+			local point, on = camera:WorldToViewportPoint(silentState.targetPos)
+			if point.Z > 0 and on then
+				targetDot.Position = Vector2.new(point.X, point.Y)
+				targetDot.Visible = true
+			else
+				targetDot.Visible = false
+			end
+		else
+			targetDot.Visible = false
+		end
 	end
 
 	frameAccumulator = frameAccumulator + dt
